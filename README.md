@@ -5,9 +5,9 @@ Reliable webhook delivery for your app: signed, queued and recorded attempt by a
 [![CI](https://github.com/amosman26/hookline/actions/workflows/ci.yml/badge.svg)](https://github.com/amosman26/hookline/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-> Early days. v0.1.0 covers API keys, endpoint registration, event ingestion and
-> signed delivery through a queue. Retries with backoff, dead-lettering, replay and
-> the dashboard are next (see [Roadmap](#roadmap)). A demo will follow the dashboard.
+> Early days. v0.2.0 adds retries with backoff, dead-lettering, replay, idempotency keys,
+> rate limiting and secret rotation to the core delivery path. The dashboard and
+> observability are next (see [Roadmap](#roadmap)). A demo will follow the dashboard.
 
 ## Why
 
@@ -18,54 +18,51 @@ posts an event once and Hookline owns getting it to every subscribed endpoint.
 
 ## Features
 
-Working today (v0.1.0):
+Working today (v0.2.0):
 
 - **Project API keys.** Keys look like `hl_live_…`; only a SHA-256 hash is stored.
 - **Endpoints and subscriptions.** Register URLs, subscribe each one to event types,
   enable or disable them. Each endpoint gets its own `whsec_…` signing secret.
 - **Event ingestion with fan-out.** `POST /v1/events` stores the event and one
   delivery per subscribed endpoint in a single transaction, then queues them.
+- **Idempotency keys.** `POST /v1/events` takes an optional `Idempotency-Key` header.
+  A retry with the same key, type and payload gets the original event back (`202`,
+  `Idempotent-Replayed: true`, deliveries with their current status) and nothing is
+  stored or queued twice; the same key with a different event is refused with `422`.
+  Keys are scoped to the project and don't expire yet.
+- **Per-key rate limiting.** `POST /v1/events` allows 600 requests a minute per API key
+  by default (`INGEST_RATE_LIMIT`, `INGEST_RATE_WINDOW_SECONDS`; `0` turns it off),
+  counted in Redis so every API instance shares the budget. Responses carry
+  `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`; beyond the limit the
+  API answers `429` with `Retry-After` and stores nothing. It is a fixed window, so up
+  to twice the limit can get through around a window boundary, and if Redis is
+  unreachable the limit is skipped rather than refusing events.
 - **Signed delivery.** HMAC-SHA256 over the id, timestamp and body, sent in
-  `Hookline-*` headers. The signing package can sign with more than one secret at
-  a time, ready for secret rotation.
+  `Hookline-*` headers. The signing package's `verify()` rejects timestamps more than
+  five minutes from the receiver's clock, in either direction.
+- **Secret rotation with an overlap.** `POST /v1/endpoints/:id/rotate-secret` issues a
+  new secret and returns it once. The old one keeps signing alongside it for 24 hours
+  by default (`overlapSeconds`, up to 7 days; `0` retires it at once), so every
+  delivery in that window carries two `v1=` signatures and receivers can switch over
+  without dropping a request. At most two secrets are ever active.
+- **Retries with backoff.** Timeouts, network errors, 408, 429 and 5xx are retried with
+  exponential backoff and full jitter (a random wait up to 5 s, then up to 10 s, 20 s
+  and so on, longer if `Retry-After` asks, capped at 6 hours), up to 12 attempts. Any
+  other 4xx fails the delivery at once.
+- **Dead-lettering and replay.** A delivery still failing after its 12th attempt
+  becomes `dead`, kept apart from `failed` (refused by the receiver), and the worker
+  logs a warning. `POST /v1/deliveries/:id/replay` queues a `failed` or `dead` delivery
+  again with a fresh set of 12 attempts; earlier attempts stay in its history and the
+  event keeps its `Hookline-Id`.
 - **Attempt history.** Every try is stored with status code, duration, the first
   4 KB of the response body and any network error.
 - **Crash-safe queueing.** Postgres is the source of truth; on start-up the worker
   re-queues any delivery still pending, so a Redis outage or a missed enqueue
   doesn't lose work.
 
-On main since v0.1.0: timeouts, network errors, 408, 429 and 5xx are retried with
-exponential backoff and full jitter (a random wait up to 5 s, then up to 10 s, 20 s
-and so on, longer if `Retry-After` asks, up to 12 attempts); any other 4xx fails the
-delivery at once. A delivery still failing after its 12th attempt is dead-lettered:
-its status becomes `dead`, kept apart from `failed` (refused by the receiver), and the
-worker logs a warning. `POST /v1/deliveries/:id/replay` puts a `failed` or `dead`
-delivery back in the queue with a fresh set of 12 attempts; earlier attempts stay in
-its history and the event keeps its `Hookline-Id`. `POST /v1/events` takes an
-optional `Idempotency-Key` header: a retry with the same key, type and payload gets
-the original event back (`202`, `Idempotent-Replayed: true`, deliveries with their
-current status) and nothing is stored or queued twice; the same key with a different
-event is refused with `422`. Keys are scoped to the project and don't expire yet.
-
-The signing package's `verify()` now rejects timestamps more than five minutes from
-the receiver's clock, in either direction.
-
-`POST /v1/events` is rate-limited per API key: 600 requests a minute by default
-(`INGEST_RATE_LIMIT`, `INGEST_RATE_WINDOW_SECONDS`; `0` turns it off), counted in Redis
-so every API instance shares the budget. Responses carry `RateLimit-Limit`,
-`RateLimit-Remaining` and `RateLimit-Reset`; beyond the limit the API answers `429` with
-`Retry-After` and stores nothing. It is a fixed window, so up to twice the limit can get
-through around a window boundary. If Redis is unreachable the limit is skipped rather
-than refusing events.
-
-`POST /v1/endpoints/:id/rotate-secret` issues a new signing secret and returns it once.
-The old secret keeps signing alongside it for 24 hours by default (`overlapSeconds`, up
-to 7 days; `0` retires it at once), so every delivery in that window carries two `v1=`
-signatures and receivers can switch over without dropping a request. Rotating again
-during an overlap retires the oldest secret, so at most two are ever active. Endpoint
-responses show `previousSecretExpiresAt` while the overlap lasts.
-
-Not yet: the dashboard and OpenAPI docs.
+Not yet: the dashboard and OpenAPI docs. The delivery guarantee, the retry policy and
+their known gaps are written up in
+[ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
 
 ## Architecture
 
@@ -254,10 +251,6 @@ packages/
 
 ## Roadmap
 
-- **v0.2.0, reliability and security:** retry timeouts, 408, 429 and 5xx with
-  exponential backoff and full jitter; dead-letter after 12 attempts; manual replay;
-  `Idempotency-Key`; per-key rate limiting; a five-minute timestamp tolerance; secret
-  rotation with an overlap window.
 - **v0.3.0, dashboard and observability:** a Next.js dashboard for endpoints and
   attempt timelines, OpenTelemetry tracing, Prometheus metrics, partitioned attempt
   storage and measured load-test results.

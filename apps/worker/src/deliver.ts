@@ -19,7 +19,7 @@ import {
 } from "./retry";
 import { send as defaultSend, type SendResult, type WebhookRequest } from "./send";
 
-export const USER_AGENT = "Hookline/0.1";
+export const USER_AGENT = "Hookline/0.2";
 
 /**
  * What one run of a delivery job did. `retrying` means the attempt failed in
