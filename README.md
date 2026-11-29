@@ -100,7 +100,9 @@ until then this section stays empty rather than guessed.
   an accepted event: it is logged and left for the sweep.
 - **At-least-once, not exactly-once.** A worker can crash after the endpoint answered
   but before the attempt is recorded, so the same event can arrive twice. Receivers
-  should de-duplicate on `Hookline-Id`, which stays the same on every attempt.
+  should de-duplicate on `Hookline-Id`, which stays the same on every attempt. The
+  reasoning, the retry policy and the known gaps are in
+  [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
 - **Hashed API keys.** Keys are random and high-entropy, so a plain SHA-256 hash is
   enough (no bcrypt cost on every request) and a database leak doesn't leak keys.
 - **The signature covers id and timestamp, not just the body.** That stops a captured
@@ -239,6 +241,8 @@ local receiver and checks the signature.
 ## Project structure
 
 ```text
+docs/
+  adr/        Architecture decision records
 apps/
   api/        NestJS REST API: auth, endpoints, events, replay, create-key CLI
   worker/     BullMQ consumer that signs, sends and records attempts
