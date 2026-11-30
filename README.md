@@ -60,7 +60,11 @@ Working today (v0.2.0):
   re-queues any delivery still pending, so a Redis outage or a missed enqueue
   doesn't lose work.
 
-Not yet: the dashboard and OpenAPI docs. The delivery guarantee, the retry policy and
+On main since v0.2.0: the start of the **dashboard** (`apps/dashboard`, Next.js). Sign in
+by pasting a project API key; the dashboard checks it against the API and shows the
+project. Endpoint lists, delivery success rates and attempt timelines come next.
+
+Not yet: the rest of the dashboard and OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
 [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
 
@@ -107,6 +111,12 @@ until then this section stays empty rather than guessed.
 - **The worker is careful with responses it doesn't control.** It doesn't follow
   redirects, caps the stored response body at 4 KB and applies one 10 s timeout to
   the whole exchange, body included.
+- **The dashboard holds no data of its own.** Server components call the public API
+  with the signed-in key, so the dashboard can't see anything an API client couldn't.
+  The key sits in an httpOnly, SameSite=Lax cookie (Secure outside development) for
+  eight hours and is checked against `GET /v1/project` on every page load, so revoking
+  a key signs its dashboard sessions out too. The trade-off: no server-side session
+  store, so signing out only clears that browser's cookie.
 - **Hand-rolled input validation.** The API surface is small, so plain functions that
   return every problem at once (400 with `message: string[]`) keep the dependencies
   down and the tests direct.
@@ -122,7 +132,8 @@ pnpm build && pnpm start
 ```
 
 That starts Postgres and Redis in Docker, applies the migrations, and runs the API on
-<http://localhost:3000> with the worker next to it. Without Docker, leave out
+<http://localhost:3000> with the worker next to it and the dashboard on
+<http://localhost:3001>. Without Docker, leave out
 `pnpm infra:up` and point `DATABASE_URL` and `REDIS_URL` in `.env` at your own
 Postgres 16 and Redis 7.
 
@@ -155,6 +166,9 @@ curl -s localhost:3000/v1/events \
 
 The API answers `202` with the event id and one `pending` delivery per subscribed
 endpoint; the worker delivers it a moment later.
+
+To use the dashboard, open <http://localhost:3001> and sign in with the same key. It
+talks to the API at `HOOKLINE_API_URL` (default `http://localhost:3000`).
 
 ## API overview
 
@@ -233,7 +247,8 @@ Unit tests run anywhere. Integration and end-to-end tests use real Postgres and 
 from `DATABASE_URL` and `REDIS_URL` (never mocks of them) and are skipped locally when
 those aren't set; CI runs them against `postgres:16` and `redis:7` service containers.
 The end-to-end suite posts an event to the API, lets a real worker deliver it to a
-local receiver and checks the signature.
+local receiver and checks the signature. The dashboard's tests run its API client
+against a real local HTTP server, including timeouts and refused connections.
 
 ## Project structure
 
@@ -243,6 +258,7 @@ docs/
 apps/
   api/        NestJS REST API: auth, endpoints, events, replay, create-key CLI
   worker/     BullMQ consumer that signs, sends and records attempts
+  dashboard/  Next.js (App Router) dashboard that signs in with an API key
 packages/
   db/         Drizzle schema, SQL migrations and migrate CLI
   queue/      Queue name, job shape and Redis connection shared by API and worker
