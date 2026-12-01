@@ -61,8 +61,10 @@ Working today (v0.2.0):
   doesn't lose work.
 
 On main since v0.2.0: the start of the **dashboard** (`apps/dashboard`, Next.js). Sign in
-by pasting a project API key; the dashboard checks it against the API and shows the
-project. Endpoint lists, delivery success rates and attempt timelines come next.
+by pasting a project API key; the dashboard checks it against the API and lists the
+project's endpoints with their delivered, failed, dead and pending counts and success
+rate over the last 24 hours (from `GET /v1/endpoints/stats`). Attempt timelines and
+replay from the dashboard come next.
 
 Not yet: the rest of the dashboard and OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
@@ -167,8 +169,8 @@ curl -s localhost:3000/v1/events \
 The API answers `202` with the event id and one `pending` delivery per subscribed
 endpoint; the worker delivers it a moment later.
 
-To use the dashboard, open <http://localhost:3001> and sign in with the same key. It
-talks to the API at `HOOKLINE_API_URL` (default `http://localhost:3000`).
+To use the dashboard, open <http://localhost:3001> and sign in with the same key: the
+endpoint you just registered is listed with its success rate. It talks to the API at `HOOKLINE_API_URL` (default `http://localhost:3000`).
 
 ## API overview
 
