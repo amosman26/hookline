@@ -10,6 +10,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Query,
 } from "@nestjs/common";
 import type { Endpoint } from "@hookline/db";
 import { CurrentProject, type AuthenticatedProject } from "../auth/authenticated-project";
@@ -17,11 +18,12 @@ import {
   EndpointInputError,
   parseCreateEndpoint,
   parseRotateSecret,
+  parseStatsWindow,
   parseUpdateEndpoint,
   type CreateEndpointInput,
   type UpdateEndpointInput,
 } from "./endpoint-input";
-import { EndpointsService } from "./endpoints.service";
+import { EndpointsService, type EndpointDeliveryStats } from "./endpoints.service";
 
 export interface EndpointResponse {
   id: string;
@@ -41,6 +43,25 @@ export interface EndpointResponse {
 /** Returned on creation and rotation: the only times the signing secret is shown. */
 export interface CreatedEndpointResponse extends EndpointResponse {
   secret: string;
+}
+
+export interface EndpointStatsResponse extends EndpointDeliveryStats {
+  /**
+   * succeeded / (succeeded + failed + dead), from 0 to 1; null while nothing
+   * in the window has finished. Pending deliveries are left out: they have
+   * not succeeded or failed yet.
+   */
+  successRate: number | null;
+}
+
+export interface EndpointStatsListResponse {
+  windowHours: number;
+  data: EndpointStatsResponse[];
+}
+
+function toStatsResponse(stats: EndpointDeliveryStats): EndpointStatsResponse {
+  const finished = stats.succeeded + stats.failed + stats.dead;
+  return { ...stats, successRate: finished === 0 ? null : stats.succeeded / finished };
 }
 
 function toResponse(endpoint: Endpoint): EndpointResponse {
@@ -95,6 +116,21 @@ export class EndpointsController {
   async list(@CurrentProject() auth: AuthenticatedProject): Promise<{ data: EndpointResponse[] }> {
     const rows = await this.endpoints.list(auth.projectId);
     return { data: rows.map(toResponse) };
+  }
+
+  /**
+   * Delivery counts and success rate per endpoint for deliveries created in
+   * the last `windowHours` (default 24, at most 720). Declared before
+   * GET :id so "stats" is not taken for an endpoint id.
+   */
+  @Get("stats")
+  async stats(
+    @CurrentProject() auth: AuthenticatedProject,
+    @Query("windowHours") windowHours: unknown,
+  ): Promise<EndpointStatsListResponse> {
+    const hours = validate(parseStatsWindow, windowHours);
+    const rows = await this.endpoints.deliveryStats(auth.projectId, hours);
+    return { windowHours: hours, data: rows.map(toStatsResponse) };
   }
 
   @Get(":id")

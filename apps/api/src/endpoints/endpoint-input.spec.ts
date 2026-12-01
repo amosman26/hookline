@@ -1,10 +1,12 @@
 import {
   DEFAULT_ROTATION_OVERLAP_SECONDS,
+  DEFAULT_STATS_WINDOW_HOURS,
   EndpointInputError,
   generateEndpointSecret,
   MAX_ROTATION_OVERLAP_SECONDS,
   parseCreateEndpoint,
   parseRotateSecret,
+  parseStatsWindow,
   parseUpdateEndpoint,
 } from "./endpoint-input";
 
@@ -152,5 +154,35 @@ describe("parseRotateSecret", () => {
       "secret is not a known field",
     ]);
     expect(problemsOf(() => parseRotateSecret([]))).toEqual(["body must be a JSON object"]);
+  });
+});
+
+describe("parseStatsWindow", () => {
+  it("defaults to 24 hours", () => {
+    expect(parseStatsWindow(undefined)).toBe(DEFAULT_STATS_WINDOW_HOURS);
+    expect(DEFAULT_STATS_WINDOW_HOURS).toBe(24);
+  });
+
+  it.each([
+    ["1", 1],
+    ["24", 24],
+    ["168", 168],
+    ["720", 720],
+    ["0720", 720],
+  ])("accepts %s", (value, hours) => {
+    expect(parseStatsWindow(value)).toBe(hours);
+  });
+
+  it.each([["0"], ["721"], ["-1"], ["1.5"], ["1e2"], [" 24"], [""], ["abc"], ["99999"]])(
+    "refuses %j",
+    (value) => {
+      expect(problemsOf(() => parseStatsWindow(value))).toEqual([
+        "windowHours must be a whole number from 1 to 720 (30 days)",
+      ]);
+    },
+  );
+
+  it("refuses a repeated parameter", () => {
+    expect(problemsOf(() => parseStatsWindow(["24", "48"]))).toHaveLength(1);
   });
 });

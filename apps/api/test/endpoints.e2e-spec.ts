@@ -2,7 +2,7 @@ import "reflect-metadata";
 import { randomUUID } from "node:crypto";
 import { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
-import { apiKeys, endpoints, projects } from "@hookline/db";
+import { apiKeys, deliveries, endpoints, events, projects } from "@hookline/db";
 import { eq } from "drizzle-orm";
 import request from "supertest";
 import { AppModule } from "../src/app.module";
@@ -249,6 +249,100 @@ describeWithDb("endpoints API", () => {
       await api().post(`/v1/endpoints/${randomUUID()}/rotate-secret`).expect(404);
       await api().post("/v1/endpoints/not-a-uuid/rotate-secret").expect(400);
       expect((await stored(created.id)).secret).toBe(created.secret);
+    });
+  });
+
+  describe("delivery stats", () => {
+    let statsKey: string;
+    let projectId: string;
+
+    beforeAll(async () => {
+      statsKey = await projectWithKey("Stats");
+      const res = await api(statsKey).get("/v1/project").expect(200);
+      projectId = res.body.id;
+    });
+
+    async function addDeliveries(
+      endpointId: string,
+      statuses: ("pending" | "succeeded" | "failed" | "dead")[],
+      createdAt = new Date(),
+    ): Promise<void> {
+      for (const status of statuses) {
+        const [event] = await testDb.db
+          .insert(events)
+          .values({ projectId, type: "invoice.paid", payload: {}, createdAt })
+          .returning();
+        if (!event) throw new Error("insert returned no row");
+        await testDb.db
+          .insert(deliveries)
+          .values({ projectId, eventId: event.id, endpointId, status, createdAt });
+      }
+    }
+
+    it("counts deliveries by status and works out the success rate", async () => {
+      const register = async (url: string): Promise<{ id: string }> =>
+        (
+          await api(statsKey)
+            .post("/v1/endpoints")
+            .send({ url, eventTypes: ["invoice.paid"] })
+            .expect(201)
+        ).body;
+      const busy = await register("https://example.com/busy");
+      const quiet = await register("https://example.com/quiet");
+
+      await addDeliveries(busy.id, ["succeeded", "succeeded", "succeeded", "failed", "dead"]);
+      await addDeliveries(busy.id, ["pending"]);
+      // Older than the default 24-hour window.
+      await addDeliveries(busy.id, ["failed", "failed"], new Date(Date.now() - 48 * 3600_000));
+
+      const res = await api(statsKey).get("/v1/endpoints/stats").expect(200);
+      expect(res.body).toEqual({
+        windowHours: 24,
+        data: [
+          {
+            endpointId: busy.id,
+            pending: 1,
+            succeeded: 3,
+            failed: 1,
+            dead: 1,
+            successRate: 0.6,
+          },
+          { endpointId: quiet.id, pending: 0, succeeded: 0, failed: 0, dead: 0, successRate: null },
+        ],
+      });
+
+      const week = await api(statsKey).get("/v1/endpoints/stats?windowHours=168").expect(200);
+      expect(week.body.windowHours).toBe(168);
+      expect(week.body.data[0]).toMatchObject({ succeeded: 3, failed: 3, dead: 1 });
+      expect(week.body.data[0].successRate).toBeCloseTo(3 / 7);
+    });
+
+    it("leaves out other projects' endpoints", async () => {
+      const own = await api(otherKey).get("/v1/endpoints").expect(200);
+      const res = await api(otherKey).get("/v1/endpoints/stats").expect(200);
+      expect(res.body.data.map((row: { endpointId: string }) => row.endpointId)).toEqual(
+        own.body.data.map((endpoint: { id: string }) => endpoint.id),
+      );
+      const statsIds = (await api(statsKey).get("/v1/endpoints").expect(200)).body.data.map(
+        (endpoint: { id: string }) => endpoint.id,
+      );
+      expect(statsIds).toHaveLength(2);
+      for (const id of statsIds) {
+        expect(res.body.data).not.toContainEqual(expect.objectContaining({ endpointId: id }));
+      }
+    });
+
+    it("validates windowHours", async () => {
+      for (const bad of ["0", "721", "1.5", "day"]) {
+        const res = await api(statsKey).get(`/v1/endpoints/stats?windowHours=${bad}`).expect(400);
+        expect(res.body.message).toEqual([
+          "windowHours must be a whole number from 1 to 720 (30 days)",
+        ]);
+      }
+    });
+
+    it("requires an API key", async () => {
+      await request(app.getHttpServer()).get("/v1/endpoints/stats").expect(401);
     });
   });
 });

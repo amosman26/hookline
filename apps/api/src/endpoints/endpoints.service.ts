@@ -1,5 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common";
-import { endpoints, type Endpoint } from "@hookline/db";
+import { deliveries, endpoints, type Endpoint } from "@hookline/db";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { DB, type Database } from "../database/database.module";
 import {
@@ -8,6 +8,15 @@ import {
   type RotateSecretInput,
   type UpdateEndpointInput,
 } from "./endpoint-input";
+
+/** Delivery counts for one endpoint over the stats window. */
+export interface EndpointDeliveryStats {
+  endpointId: string;
+  pending: number;
+  succeeded: number;
+  failed: number;
+  dead: number;
+}
 
 /**
  * Every query is scoped by project id, so one project can never read or
@@ -82,6 +91,36 @@ export class EndpointsService {
       .where(and(eq(endpoints.projectId, projectId), eq(endpoints.id, id)))
       .returning();
     return row ?? null;
+  }
+
+  /**
+   * Counts each endpoint's deliveries by current status, for deliveries
+   * created in the last `windowHours`. Every endpoint of the project gets a
+   * row, zeros included. One grouped query; the join reads deliveries
+   * through deliveries_endpoint_id_created_at_idx.
+   */
+  async deliveryStats(projectId: string, windowHours: number): Promise<EndpointDeliveryStats[]> {
+    const count = (status: string) =>
+      sql<number>`(count(${deliveries.id}) filter (where ${deliveries.status} = ${status}))::int`;
+    return this.db
+      .select({
+        endpointId: endpoints.id,
+        pending: count("pending"),
+        succeeded: count("succeeded"),
+        failed: count("failed"),
+        dead: count("dead"),
+      })
+      .from(endpoints)
+      .leftJoin(
+        deliveries,
+        and(
+          eq(deliveries.endpointId, endpoints.id),
+          sql`${deliveries.createdAt} >= now() - ${windowHours} * interval '1 hour'`,
+        ),
+      )
+      .where(eq(endpoints.projectId, projectId))
+      .groupBy(endpoints.id)
+      .orderBy(asc(endpoints.createdAt), asc(endpoints.id));
   }
 
   async remove(projectId: string, id: string): Promise<boolean> {

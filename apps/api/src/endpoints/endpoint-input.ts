@@ -213,3 +213,22 @@ export function parseRotateSecret(value: unknown): RotateSecretInput {
   if (problems.length > 0) throw new EndpointInputError(problems);
   return { overlapSeconds: overlap as number };
 }
+
+export const DEFAULT_STATS_WINDOW_HOURS = 24;
+/** 30 days: the stats read deliveries by creation time, so keep the scan bounded. */
+export const MAX_STATS_WINDOW_HOURS = 720;
+
+/**
+ * The `windowHours` query parameter of GET /v1/endpoints/stats: a whole
+ * number of hours from 1 to 720, 24 when absent.
+ */
+export function parseStatsWindow(value: unknown): number {
+  if (value === undefined) return DEFAULT_STATS_WINDOW_HOURS;
+  const hours = typeof value === "string" && /^\d{1,4}$/.test(value) ? Number(value) : NaN;
+  if (!(hours >= 1 && hours <= MAX_STATS_WINDOW_HOURS)) {
+    throw new EndpointInputError([
+      `windowHours must be a whole number from 1 to ${MAX_STATS_WINDOW_HOURS} (30 days)`,
+    ]);
+  }
+  return hours;
+}

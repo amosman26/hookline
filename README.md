@@ -181,6 +181,7 @@ key's own project. Bodies are JSON; unknown fields are rejected with `400`.
 | `GET`    | `/v1/project`                     | The project the key belongs to                                     |
 | `POST`   | `/v1/endpoints`                   | Register an endpoint; returns its secret once                      |
 | `GET`    | `/v1/endpoints`                   | List endpoints                                                     |
+| `GET`    | `/v1/endpoints/stats`             | Delivery counts and success rate per endpoint (`?windowHours=24`)  |
 | `GET`    | `/v1/endpoints/:id`               | Fetch one endpoint                                                 |
 | `PATCH`  | `/v1/endpoints/:id`               | Change `url`, `description`, `eventTypes` or `enabled`             |
 | `POST`   | `/v1/endpoints/:id/rotate-secret` | Issue a new secret; the old one signs too for `overlapSeconds`     |
