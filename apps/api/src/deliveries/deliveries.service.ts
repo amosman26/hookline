@@ -1,8 +1,17 @@
 import { Inject, Injectable } from "@nestjs/common";
-import { deliveries, endpoints, type Delivery } from "@hookline/db";
-import { and, eq, inArray } from "drizzle-orm";
+import {
+  deliveries,
+  deliveryAttempts,
+  endpoints,
+  events,
+  type Delivery,
+  type DeliveryAttempt,
+  type Event,
+} from "@hookline/db";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { DB, type Database } from "../database/database.module";
 import { DeliveryQueue } from "../queue/delivery-queue";
+import type { DeliveryListQuery } from "./delivery-input";
 
 /** Only finished, unsuccessful deliveries can be replayed. */
 export const REPLAYABLE = ["failed", "dead"] as const;
@@ -12,12 +21,68 @@ export type ReplayResult =
   | { outcome: "not_found" }
   | { outcome: "not_replayable"; reason: string };
 
+export interface DeliverySummary {
+  delivery: Delivery;
+  eventType: string;
+}
+
+export interface DeliveryDetail {
+  delivery: Delivery;
+  event: Event;
+  endpointUrl: string;
+  attempts: DeliveryAttempt[];
+}
+
 @Injectable()
 export class DeliveriesService {
   constructor(
     @Inject(DB) private readonly db: Database,
     private readonly queue: DeliveryQueue,
   ) {}
+
+  /**
+   * An endpoint's deliveries, newest first. Null when the endpoint does not
+   * exist in this project, so the caller can answer 404 rather than an empty
+   * list that hides a wrong id.
+   */
+  async listForEndpoint(
+    projectId: string,
+    query: DeliveryListQuery,
+  ): Promise<DeliverySummary[] | null> {
+    const [endpoint] = await this.db
+      .select({ id: endpoints.id })
+      .from(endpoints)
+      .where(and(eq(endpoints.id, query.endpointId), eq(endpoints.projectId, projectId)));
+    if (!endpoint) return null;
+
+    const conditions = [eq(deliveries.endpointId, endpoint.id)];
+    if (query.status) conditions.push(eq(deliveries.status, query.status));
+    return this.db
+      .select({ delivery: deliveries, eventType: events.type })
+      .from(deliveries)
+      .innerJoin(events, eq(events.id, deliveries.eventId))
+      .where(and(...conditions))
+      .orderBy(desc(deliveries.createdAt), desc(deliveries.id))
+      .limit(query.limit);
+  }
+
+  /** One delivery with its event and every attempt, oldest attempt first. */
+  async detail(projectId: string, deliveryId: string): Promise<DeliveryDetail | null> {
+    const [row] = await this.db
+      .select({ delivery: deliveries, event: events, endpointUrl: endpoints.url })
+      .from(deliveries)
+      .innerJoin(events, eq(events.id, deliveries.eventId))
+      .innerJoin(endpoints, eq(endpoints.id, deliveries.endpointId))
+      .where(and(eq(deliveries.id, deliveryId), eq(deliveries.projectId, projectId)));
+    if (!row) return null;
+
+    const attempts = await this.db
+      .select()
+      .from(deliveryAttempts)
+      .where(eq(deliveryAttempts.deliveryId, deliveryId))
+      .orderBy(asc(deliveryAttempts.attemptNumber));
+    return { ...row, attempts };
+  }
 
   /**
    * Makes a `failed` or `dead` delivery `pending` again and queues it. The

@@ -177,19 +177,21 @@ endpoint you just registered is listed with its success rate. It talks to the AP
 Every route except `/health` needs `Authorization: Bearer <api key>` and only sees the
 key's own project. Bodies are JSON; unknown fields are rejected with `400`.
 
-| Method   | Path                              | Purpose                                                            |
-| -------- | --------------------------------- | ------------------------------------------------------------------ |
-| `GET`    | `/health`                         | Liveness check, no auth                                            |
-| `GET`    | `/v1/project`                     | The project the key belongs to                                     |
-| `POST`   | `/v1/endpoints`                   | Register an endpoint; returns its secret once                      |
-| `GET`    | `/v1/endpoints`                   | List endpoints                                                     |
-| `GET`    | `/v1/endpoints/stats`             | Delivery counts and success rate per endpoint (`?windowHours=24`)  |
-| `GET`    | `/v1/endpoints/:id`               | Fetch one endpoint                                                 |
-| `PATCH`  | `/v1/endpoints/:id`               | Change `url`, `description`, `eventTypes` or `enabled`             |
-| `POST`   | `/v1/endpoints/:id/rotate-secret` | Issue a new secret; the old one signs too for `overlapSeconds`     |
-| `DELETE` | `/v1/endpoints/:id`               | Remove an endpoint and its deliveries                              |
-| `POST`   | `/v1/events`                      | Accept `{ type, payload }` and fan it out (`202 Accepted`)         |
-| `POST`   | `/v1/deliveries/:id/replay`       | Queue a `failed` or `dead` delivery again (`202`; `409` otherwise) |
+| Method   | Path                              | Purpose                                                                    |
+| -------- | --------------------------------- | -------------------------------------------------------------------------- |
+| `GET`    | `/health`                         | Liveness check, no auth                                                    |
+| `GET`    | `/v1/project`                     | The project the key belongs to                                             |
+| `POST`   | `/v1/endpoints`                   | Register an endpoint; returns its secret once                              |
+| `GET`    | `/v1/endpoints`                   | List endpoints                                                             |
+| `GET`    | `/v1/endpoints/stats`             | Delivery counts and success rate per endpoint (`?windowHours=24`)          |
+| `GET`    | `/v1/endpoints/:id`               | Fetch one endpoint                                                         |
+| `PATCH`  | `/v1/endpoints/:id`               | Change `url`, `description`, `eventTypes` or `enabled`                     |
+| `POST`   | `/v1/endpoints/:id/rotate-secret` | Issue a new secret; the old one signs too for `overlapSeconds`             |
+| `DELETE` | `/v1/endpoints/:id`               | Remove an endpoint and its deliveries                                      |
+| `POST`   | `/v1/events`                      | Accept `{ type, payload }` and fan it out (`202 Accepted`)                 |
+| `GET`    | `/v1/deliveries`                  | An endpoint's deliveries, newest first (`?endpointId=`, `status`, `limit`) |
+| `GET`    | `/v1/deliveries/:id`              | One delivery: request body and every attempt with its response             |
+| `POST`   | `/v1/deliveries/:id/replay`       | Queue a `failed` or `dead` delivery again (`202`; `409` otherwise)         |
 
 Endpoint URLs must be `http` or `https` without credentials. Event types are 1–100
 characters of letters, digits and `._:-`, starting with a letter or digit; an endpoint
