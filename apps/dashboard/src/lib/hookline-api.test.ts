@@ -1,6 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { fetchEndpointOverview, fetchProject } from "./hookline-api";
+import {
+  fetchDeliveryDetail,
+  fetchEndpointDeliveries,
+  fetchEndpointOverview,
+  fetchProject,
+} from "./hookline-api";
 
 // A real HTTP server standing in for the API, so the tests exercise fetch,
 // headers and timeouts rather than a mock of them.
@@ -214,6 +219,147 @@ describe("fetchEndpointOverview", () => {
       { windowHours: 24, data: [] },
     );
     await expect(fetchEndpointOverview(KEY, { baseUrl })).resolves.toEqual({
+      status: "unavailable",
+      reason: "unexpected response",
+    });
+  });
+});
+
+const ENDPOINT_ID = "5f0c6a1e-3b7d-4c2a-9e1f-0a1b2c3d4e5f";
+const DELIVERY_ID = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a";
+
+const summary = (id: string, extra: object = {}) => ({
+  id,
+  eventId: "1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6",
+  eventType: "invoice.paid",
+  endpointId: ENDPOINT_ID,
+  status: "failed",
+  attemptCount: 3,
+  createdAt: "2026-12-02T10:00:00.000Z",
+  updatedAt: "2026-12-02T10:05:00.000Z",
+  ...extra,
+});
+
+describe("fetchEndpointDeliveries", () => {
+  const endpoint = {
+    id: ENDPOINT_ID,
+    url: "https://example.com/hooks",
+    description: "billing",
+    eventTypes: ["invoice.paid"],
+    enabled: true,
+    previousSecretExpiresAt: null,
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  };
+
+  function api(endpointBody: unknown, list: unknown, statuses = { one: 200, list: 200 }): Handler {
+    return (req, res) => {
+      const isList = req.url?.startsWith("/v1/deliveries") ?? false;
+      json(isList ? statuses.list : statuses.one, isList ? list : endpointBody)(req, res);
+    };
+  }
+
+  beforeEach(() => {
+    requestedUrls = [];
+  });
+
+  it("returns the endpoint and its deliveries, asking for both in parallel", async () => {
+    handler = api(endpoint, { data: [summary(DELIVERY_ID, { extra: 1 })] });
+    await expect(fetchEndpointDeliveries(KEY, ENDPOINT_ID, { baseUrl })).resolves.toEqual({
+      status: "ok",
+      result: {
+        endpoint: {
+          id: ENDPOINT_ID,
+          url: "https://example.com/hooks",
+          description: "billing",
+          eventTypes: ["invoice.paid"],
+          enabled: true,
+          createdAt: "2026-12-01T09:00:00.000Z",
+        },
+        deliveries: [summary(DELIVERY_ID)],
+      },
+    });
+    expect(requestedUrls.sort()).toEqual([
+      `/v1/deliveries?endpointId=${ENDPOINT_ID}&limit=50`,
+      `/v1/endpoints/${ENDPOINT_ID}`,
+    ]);
+  });
+
+  it("reports an unknown endpoint as not found", async () => {
+    handler = api({ message: "Endpoint not found" }, { message: "no" }, { one: 404, list: 404 });
+    await expect(fetchEndpointDeliveries(KEY, ENDPOINT_ID, { baseUrl })).resolves.toEqual({
+      status: "not_found",
+    });
+  });
+
+  it("doesn't ask the API about an id that isn't a UUID", async () => {
+    handler = json(500, {});
+    for (const id of ["stats", "../project", ""]) {
+      await expect(fetchEndpointDeliveries(KEY, id, { baseUrl })).resolves.toEqual({
+        status: "not_found",
+      });
+    }
+    expect(requestedUrls).toEqual([]);
+  });
+
+  it("reports unauthorized if either call is refused", async () => {
+    handler = api(endpoint, { message: "no" }, { one: 200, list: 401 });
+    await expect(fetchEndpointDeliveries(KEY, ENDPOINT_ID, { baseUrl })).resolves.toEqual({
+      status: "unauthorized",
+    });
+  });
+
+  it("refuses a delivery with an unknown status", async () => {
+    handler = api(endpoint, { data: [summary(DELIVERY_ID, { status: "lost" })] });
+    await expect(fetchEndpointDeliveries(KEY, ENDPOINT_ID, { baseUrl })).resolves.toEqual({
+      status: "unavailable",
+      reason: "unexpected response",
+    });
+  });
+});
+
+describe("fetchDeliveryDetail", () => {
+  const attempt = (attemptNumber: number, extra: object = {}) => ({
+    attemptNumber,
+    statusCode: 503,
+    durationMs: 120,
+    responseBody: "busy",
+    error: null,
+    attemptedAt: "2026-12-02T10:00:00.000Z",
+    ...extra,
+  });
+  const detail = {
+    ...summary(DELIVERY_ID),
+    endpointUrl: "https://example.com/hooks",
+    requestBody: '{"id":"e","type":"invoice.paid","createdAt":"x","data":{}}',
+    attempts: [
+      attempt(1, { statusCode: null, responseBody: null, error: "timed out after 10000 ms" }),
+      attempt(2),
+    ],
+  };
+
+  it("returns the delivery with its attempts", async () => {
+    handler = json(200, detail);
+    await expect(fetchDeliveryDetail(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "ok",
+      delivery: detail,
+    });
+    expect(lastRequest?.url).toBe(`/v1/deliveries/${DELIVERY_ID}`);
+  });
+
+  it("reports a delivery the key can't see as not found", async () => {
+    handler = json(404, { message: "Delivery not found" });
+    await expect(fetchDeliveryDetail(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "not_found",
+    });
+    await expect(fetchDeliveryDetail(KEY, "not-a-uuid", { baseUrl })).resolves.toEqual({
+      status: "not_found",
+    });
+  });
+
+  it("refuses a malformed attempt", async () => {
+    handler = json(200, { ...detail, attempts: [attempt(1, { durationMs: "120" })] });
+    await expect(fetchDeliveryDetail(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
       status: "unavailable",
       reason: "unexpected response",
     });

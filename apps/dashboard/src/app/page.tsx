@@ -5,6 +5,7 @@ import { describeWindow } from "@/lib/format";
 import { fetchEndpointOverview, fetchProject } from "@/lib/hookline-api";
 import { readSessionKey } from "@/lib/session";
 import { signOut } from "./actions";
+import { ApiUnavailable } from "./api-unavailable";
 import { EndpointsTable } from "./endpoints-table";
 
 export default async function OverviewPage() {
@@ -22,15 +23,7 @@ export default async function OverviewPage() {
   }
 
   if (result.status === "unavailable") {
-    return (
-      <section className="rounded-lg border border-amber-300 bg-amber-50 p-6">
-        <h1 className="text-lg font-semibold">The Hookline API isn&apos;t responding</h1>
-        <p className="mt-2 text-sm text-slate-700">
-          The dashboard couldn&apos;t load your project ({result.reason}). Check the API is running
-          and refresh the page.
-        </p>
-      </section>
-    );
+    return <ApiUnavailable what="your project" reason={result.reason} />;
   }
 
   const { project } = result;

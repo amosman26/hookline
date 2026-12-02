@@ -28,10 +28,53 @@ export interface EndpointOverview {
   endpoints: (Endpoint & { stats: DeliveryStats })[];
 }
 
+export type DeliveryStatus = "pending" | "succeeded" | "failed" | "dead";
+
+/** One row of GET /v1/deliveries. */
+export interface DeliverySummary {
+  id: string;
+  eventId: string;
+  eventType: string;
+  endpointId: string;
+  status: DeliveryStatus;
+  attemptCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One HTTP request the worker made for a delivery. */
+export interface Attempt {
+  attemptNumber: number;
+  /** Null when no response arrived; `error` says why. */
+  statusCode: number | null;
+  durationMs: number;
+  /** The first 4 KB of the response body. */
+  responseBody: string | null;
+  error: string | null;
+  attemptedAt: string;
+}
+
+/** GET /v1/deliveries/:id */
+export interface DeliveryDetail extends DeliverySummary {
+  endpointUrl: string;
+  /** The JSON body sent on every attempt. */
+  requestBody: string;
+  attempts: Attempt[];
+}
+
+export interface EndpointDeliveries {
+  endpoint: Endpoint;
+  deliveries: DeliverySummary[];
+}
+
 type Failure = { status: "unauthorized" } | { status: "unavailable"; reason: string };
+type NotFound = { status: "not_found" };
 
 export type ProjectResult = { status: "ok"; project: Project } | Failure;
 export type EndpointOverviewResult = { status: "ok"; overview: EndpointOverview } | Failure;
+export type EndpointDeliveriesResult =
+  { status: "ok"; result: EndpointDeliveries } | NotFound | Failure;
+export type DeliveryDetailResult = { status: "ok"; delivery: DeliveryDetail } | NotFound | Failure;
 
 export interface ApiOptions {
   baseUrl: string;
@@ -42,12 +85,18 @@ export interface ApiOptions {
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 
-type JsonResult<T> = { status: "ok"; body: T } | Failure;
+type JsonResult<T> = { status: "ok"; body: T } | NotFound | Failure;
+
+/** For routes where a 404 means the API is not the one we expect. */
+function notFoundAsUnavailable<T>(result: JsonResult<T>): { status: "ok"; body: T } | Failure {
+  return result.status === "not_found" ? { status: "unavailable", reason: "HTTP 404" } : result;
+}
 
 /**
  * GET `path` with the key and check the body's shape. Never throws: 401 is
- * unauthorized, and anything else that isn't a 200 with the expected body
- * (timeout, network error, other status, bad JSON) is unavailable.
+ * unauthorized, 404 is not_found, and anything else that isn't a 200 with the
+ * expected body (timeout, network error, other status, bad JSON) is
+ * unavailable.
  */
 async function getJson<T>(
   path: string,
@@ -69,6 +118,7 @@ async function getJson<T>(
   }
 
   if (response.status === 401) return { status: "unauthorized" };
+  if (response.status === 404) return { status: "not_found" };
   if (!response.ok) return { status: "unavailable", reason: `HTTP ${response.status}` };
 
   let body: unknown;
@@ -86,7 +136,7 @@ async function getJson<T>(
  * at sign-in and on every page load: a revoked key stops working at once.
  */
 export async function fetchProject(apiKey: string, options: ApiOptions): Promise<ProjectResult> {
-  const result = await getJson("/v1/project", apiKey, options, isProject);
+  const result = notFoundAsUnavailable(await getJson("/v1/project", apiKey, options, isProject));
   if (result.status !== "ok") return result;
   const { id, name, createdAt } = result.body;
   return { status: "ok", project: { id, name, createdAt } };
@@ -103,10 +153,12 @@ export async function fetchEndpointOverview(
   options: ApiOptions & { windowHours?: number },
 ): Promise<EndpointOverviewResult> {
   const { windowHours = 24, ...rest } = options;
-  const [list, stats] = await Promise.all([
+  const [listResult, statsResult] = await Promise.all([
     getJson("/v1/endpoints", apiKey, rest, isEndpointList),
     getJson(`/v1/endpoints/stats?windowHours=${windowHours}`, apiKey, rest, isStatsList),
   ]);
+  const list = notFoundAsUnavailable(listResult);
+  const stats = notFoundAsUnavailable(statsResult);
   if (list.status === "unauthorized" || stats.status === "unauthorized") {
     return { status: "unauthorized" };
   }
@@ -140,6 +192,78 @@ export async function fetchEndpointOverview(
       }),
     },
   };
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * An endpoint and its most recent deliveries, newest first:
+ * GET /v1/endpoints/:id and GET /v1/deliveries?endpointId= in parallel. An id
+ * that isn't a UUID is not_found without asking the API.
+ */
+export async function fetchEndpointDeliveries(
+  apiKey: string,
+  endpointId: string,
+  options: ApiOptions & { limit?: number },
+): Promise<EndpointDeliveriesResult> {
+  if (!UUID_PATTERN.test(endpointId)) return { status: "not_found" };
+  const { limit = 50, ...rest } = options;
+  const [endpoint, list] = await Promise.all([
+    getJson(`/v1/endpoints/${endpointId}`, apiKey, rest, isEndpoint),
+    getJson(
+      `/v1/deliveries?endpointId=${endpointId}&limit=${limit}`,
+      apiKey,
+      rest,
+      isDeliverySummaryList,
+    ),
+  ]);
+  if (endpoint.status === "unauthorized" || list.status === "unauthorized") {
+    return { status: "unauthorized" };
+  }
+  if (endpoint.status !== "ok") return endpoint;
+  if (list.status !== "ok") return list;
+  const { id, url, description, eventTypes, enabled, createdAt } = endpoint.body;
+  return {
+    status: "ok",
+    result: {
+      endpoint: { id, url, description, eventTypes, enabled, createdAt },
+      deliveries: list.body.data.map(pickSummary),
+    },
+  };
+}
+
+/** One delivery with its request body and every attempt, oldest first. */
+export async function fetchDeliveryDetail(
+  apiKey: string,
+  deliveryId: string,
+  options: ApiOptions,
+): Promise<DeliveryDetailResult> {
+  if (!UUID_PATTERN.test(deliveryId)) return { status: "not_found" };
+  const result = await getJson(`/v1/deliveries/${deliveryId}`, apiKey, options, isDeliveryDetail);
+  if (result.status !== "ok") return result;
+  const { body } = result;
+  return {
+    status: "ok",
+    delivery: {
+      ...pickSummary(body),
+      endpointUrl: body.endpointUrl,
+      requestBody: body.requestBody,
+      attempts: body.attempts.map((attempt) => ({
+        attemptNumber: attempt.attemptNumber,
+        statusCode: attempt.statusCode,
+        durationMs: attempt.durationMs,
+        responseBody: attempt.responseBody,
+        error: attempt.error,
+        attemptedAt: attempt.attemptedAt,
+      })),
+    },
+  };
+}
+
+function pickSummary(delivery: DeliverySummary): DeliverySummary {
+  const { id, eventId, eventType, endpointId, status, attemptCount, createdAt, updatedAt } =
+    delivery;
+  return { id, eventId, eventType, endpointId, status, attemptCount, createdAt, updatedAt };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,5 +320,54 @@ function isStatsList(value: unknown): value is { windowHours: number; data: Stat
     isCount(value.windowHours) &&
     Array.isArray(value.data) &&
     value.data.every(isStatsRow)
+  );
+}
+
+const DELIVERY_STATUSES: readonly unknown[] = ["pending", "succeeded", "failed", "dead"];
+
+function isDeliverySummary(value: unknown): value is DeliverySummary {
+  if (!isRecord(value)) return false;
+  const { id, eventId, eventType, endpointId, status, attemptCount, createdAt, updatedAt } = value;
+  return (
+    typeof id === "string" &&
+    typeof eventId === "string" &&
+    typeof eventType === "string" &&
+    typeof endpointId === "string" &&
+    DELIVERY_STATUSES.includes(status) &&
+    isCount(attemptCount) &&
+    typeof createdAt === "string" &&
+    typeof updatedAt === "string"
+  );
+}
+
+function isDeliverySummaryList(value: unknown): value is { data: DeliverySummary[] } {
+  return isRecord(value) && Array.isArray(value.data) && value.data.every(isDeliverySummary);
+}
+
+function isStringOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isAttempt(value: unknown): value is Attempt {
+  if (!isRecord(value)) return false;
+  const { attemptNumber, statusCode, durationMs, responseBody, error, attemptedAt } = value;
+  return (
+    isCount(attemptNumber) &&
+    (statusCode === null || isCount(statusCode)) &&
+    isCount(durationMs) &&
+    isStringOrNull(responseBody) &&
+    isStringOrNull(error) &&
+    typeof attemptedAt === "string"
+  );
+}
+
+function isDeliveryDetail(value: unknown): value is DeliveryDetail {
+  return (
+    isDeliverySummary(value) &&
+    isRecord(value) &&
+    typeof value.endpointUrl === "string" &&
+    typeof value.requestBody === "string" &&
+    Array.isArray(value.attempts) &&
+    value.attempts.every(isAttempt)
   );
 }

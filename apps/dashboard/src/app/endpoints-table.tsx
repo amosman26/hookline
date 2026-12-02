@@ -1,3 +1,4 @@
+import Link from "next/link";
 import type { EndpointOverview } from "@/lib/hookline-api";
 import { describeWindow, formatSuccessRate, rateTone, type RateTone } from "@/lib/format";
 
@@ -57,7 +58,12 @@ export function EndpointsTable({ overview }: { overview: EndpointOverview }) {
             <tr key={id} className="align-top">
               <td className="max-w-md min-w-60 px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-sm break-all">{url}</span>
+                  <Link
+                    href={`/endpoints/${id}`}
+                    className="font-mono text-sm break-all text-sky-800 underline-offset-2 hover:underline"
+                  >
+                    {url}
+                  </Link>
                   {!enabled && (
                     <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-600">
                       Disabled
