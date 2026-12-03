@@ -76,6 +76,19 @@ export type EndpointDeliveriesResult =
   { status: "ok"; result: EndpointDeliveries } | NotFound | Failure;
 export type DeliveryDetailResult = { status: "ok"; delivery: DeliveryDetail } | NotFound | Failure;
 
+/** The part of POST /v1/deliveries/:id/replay's answer the dashboard uses. */
+export interface ReplayedDelivery {
+  id: string;
+  status: DeliveryStatus;
+  attemptCount: number;
+}
+
+export type ReplayResult =
+  | { status: "ok"; delivery: ReplayedDelivery }
+  | { status: "conflict"; reason: string }
+  | NotFound
+  | Failure;
+
 export interface ApiOptions {
   baseUrl: string;
   /** Gives up after this long; the dashboard should not hang on a slow API. */
@@ -104,23 +117,42 @@ async function getJson<T>(
   options: ApiOptions,
   isExpected: (body: unknown) => body is T,
 ): Promise<JsonResult<T>> {
-  const { baseUrl, timeoutMs = DEFAULT_TIMEOUT_MS, fetch = globalThis.fetch } = options;
-  let response: Response;
-  try {
-    response = await fetch(`${baseUrl}${path}`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
-      cache: "no-store",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error) {
-    const timedOut = error instanceof DOMException && error.name === "TimeoutError";
-    return { status: "unavailable", reason: timedOut ? "timeout" : "network error" };
-  }
+  const sent = await send("GET", path, apiKey, options);
+  if (sent.status !== "sent") return sent;
+  const { response } = sent;
 
   if (response.status === 401) return { status: "unauthorized" };
   if (response.status === 404) return { status: "not_found" };
   if (!response.ok) return { status: "unavailable", reason: `HTTP ${response.status}` };
+  return readExpected(response, isExpected);
+}
 
+/** Makes the request; only a timeout or network error is a failure here. */
+async function send(
+  method: "GET" | "POST",
+  path: string,
+  apiKey: string,
+  options: ApiOptions,
+): Promise<{ status: "sent"; response: Response } | { status: "unavailable"; reason: string }> {
+  const { baseUrl, timeoutMs = DEFAULT_TIMEOUT_MS, fetch = globalThis.fetch } = options;
+  try {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { status: "sent", response };
+  } catch (error) {
+    const timedOut = error instanceof DOMException && error.name === "TimeoutError";
+    return { status: "unavailable", reason: timedOut ? "timeout" : "network error" };
+  }
+}
+
+async function readExpected<T>(
+  response: Response,
+  isExpected: (body: unknown) => body is T,
+): Promise<{ status: "ok"; body: T } | { status: "unavailable"; reason: string }> {
   let body: unknown;
   try {
     body = await response.json();
@@ -258,6 +290,57 @@ export async function fetchDeliveryDetail(
       })),
     },
   };
+}
+
+/**
+ * POST /v1/deliveries/:id/replay. The API answers 202 once the delivery is
+ * pending and queued again, and 409 with a reason when it can't be replayed
+ * (it isn't failed or dead, or its endpoint is disabled).
+ */
+export async function replayDelivery(
+  apiKey: string,
+  deliveryId: string,
+  options: ApiOptions,
+): Promise<ReplayResult> {
+  if (!UUID_PATTERN.test(deliveryId)) return { status: "not_found" };
+  const sent = await send("POST", `/v1/deliveries/${deliveryId}/replay`, apiKey, options);
+  if (sent.status !== "sent") return sent;
+  const { response } = sent;
+
+  if (response.status === 401) return { status: "unauthorized" };
+  if (response.status === 404) return { status: "not_found" };
+  if (response.status === 409) {
+    const read = await readExpected(response, isErrorBody);
+    const reason = read.status === "ok" ? errorMessage(read.body) : null;
+    return { status: "conflict", reason: reason ?? "the delivery can't be replayed right now" };
+  }
+  if (response.status !== 202) return { status: "unavailable", reason: `HTTP ${response.status}` };
+
+  const read = await readExpected(response, isReplayed);
+  if (read.status !== "ok") return read;
+  const { id, status, attemptCount } = read.body;
+  return { status: "ok", delivery: { id, status, attemptCount } };
+}
+
+function isReplayed(value: unknown): value is ReplayedDelivery {
+  if (!isRecord(value)) return false;
+  const { id, status, attemptCount } = value;
+  return typeof id === "string" && DELIVERY_STATUSES.includes(status) && isCount(attemptCount);
+}
+
+/** Nest error bodies carry `message` as a string or a list of strings. */
+function isErrorBody(value: unknown): value is { message: string | string[] } {
+  if (!isRecord(value)) return false;
+  const { message } = value;
+  return (
+    typeof message === "string" ||
+    (Array.isArray(message) && message.every((part) => typeof part === "string"))
+  );
+}
+
+function errorMessage({ message }: { message: string | string[] }): string | null {
+  const text = Array.isArray(message) ? message.join("; ") : message;
+  return text.trim() === "" ? null : text;
 }
 
 function pickSummary(delivery: DeliverySummary): DeliverySummary {

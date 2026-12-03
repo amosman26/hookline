@@ -66,10 +66,11 @@ project's endpoints with their delivered, failed, dead and pending counts and su
 rate over the last 24 hours (from `GET /v1/endpoints/stats`). Each endpoint opens on
 its latest deliveries, and each delivery on its attempt timeline: the request body it
 sent, then every attempt in order with its status code, duration, time since the
-previous attempt, error and the stored response body. Replay from the dashboard comes
-next.
+previous attempt, error and the stored response body. A failed or dead delivery can be
+replayed from that view (`POST /v1/deliveries/:id/replay`); if the API refuses, for
+example because the endpoint is disabled, its reason is shown beside the button.
 
-Not yet: replay from the dashboard and OpenAPI docs. The delivery guarantee, the retry policy and
+Not yet: OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
 [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
 

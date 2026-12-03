@@ -4,14 +4,19 @@ import { notFound, redirect } from "next/navigation";
 import { apiBaseUrl } from "@/lib/config";
 import { formatTimestamp } from "@/lib/format";
 import { fetchDeliveryDetail } from "@/lib/hookline-api";
+import { canReplay, REPLAYED_PARAM } from "@/lib/replay";
 import { readSessionKey } from "@/lib/session";
 import { ApiUnavailable } from "../../api-unavailable";
 import { StatusBadge } from "../../status-badge";
 import { AttemptTimeline, BodyBlock } from "./attempt-timeline";
+import { ReplayButton } from "./replay-button";
 
 export const metadata: Metadata = { title: "Delivery" };
 
-export default async function DeliveryPage({ params }: PageProps<"/deliveries/[id]">) {
+export default async function DeliveryPage({
+  params,
+  searchParams,
+}: PageProps<"/deliveries/[id]">) {
   const key = await readSessionKey();
   if (!key) redirect("/sign-in");
 
@@ -24,8 +29,18 @@ export default async function DeliveryPage({ params }: PageProps<"/deliveries/[i
   }
 
   const { delivery } = loaded;
+  const justReplayed = (await searchParams)[REPLAYED_PARAM] === "1";
   return (
     <section className="space-y-6">
+      {justReplayed && (
+        <p
+          role="status"
+          className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+        >
+          Replay queued. The worker sends the event again as a new chain of attempts; refresh to see
+          them.
+        </p>
+      )}
       <div>
         <Link
           href={`/endpoints/${delivery.endpointId}`}
@@ -81,6 +96,22 @@ export default async function DeliveryPage({ params }: PageProps<"/deliveries/[i
         </h2>
         <AttemptTimeline attempts={delivery.attempts} status={delivery.status} />
       </section>
+
+      {canReplay(delivery.status) && (
+        <section
+          aria-labelledby="replay-heading"
+          className="space-y-3 rounded-lg border border-slate-200 bg-white p-6"
+        >
+          <h2 id="replay-heading" className="text-lg font-semibold tracking-tight">
+            Replay
+          </h2>
+          <p className="text-sm text-slate-600">
+            Sends the same event to this endpoint again with the same <code>Hookline-Id</code>, as a
+            new chain of up to 12 attempts. Earlier attempts stay in the timeline.
+          </p>
+          <ReplayButton deliveryId={delivery.id} />
+        </section>
+      )}
     </section>
   );
 }

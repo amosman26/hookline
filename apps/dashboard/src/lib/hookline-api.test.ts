@@ -5,6 +5,7 @@ import {
   fetchEndpointDeliveries,
   fetchEndpointOverview,
   fetchProject,
+  replayDelivery,
 } from "./hookline-api";
 
 // A real HTTP server standing in for the API, so the tests exercise fetch,
@@ -362,6 +363,98 @@ describe("fetchDeliveryDetail", () => {
     await expect(fetchDeliveryDetail(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
       status: "unavailable",
       reason: "unexpected response",
+    });
+  });
+});
+
+describe("replayDelivery", () => {
+  const replayed = {
+    id: DELIVERY_ID,
+    eventId: "e1",
+    endpointId: "ep1",
+    status: "pending",
+    attemptCount: 12,
+  };
+
+  it("posts to the replay route and returns the queued delivery", async () => {
+    let body = "";
+    handler = (req, res) => {
+      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+      req.on("end", () => json(202, replayed)(req, res));
+    };
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "ok",
+      delivery: { id: DELIVERY_ID, status: "pending", attemptCount: 12 },
+    });
+    expect(lastRequest?.method).toBe("POST");
+    expect(lastRequest?.url).toBe(`/v1/deliveries/${DELIVERY_ID}/replay`);
+    expect(lastRequest?.headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(body).toBe("");
+  });
+
+  it("passes on the API's reason when the delivery can't be replayed", async () => {
+    handler = json(409, {
+      message: "endpoint is disabled; enable it first",
+      error: "Conflict",
+      statusCode: 409,
+    });
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "conflict",
+      reason: "endpoint is disabled; enable it first",
+    });
+
+    handler = json(409, { message: ["first", "second"] });
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "conflict",
+      reason: "first; second",
+    });
+  });
+
+  it("still reports a conflict when the 409 body is unreadable", async () => {
+    handler = (_req, res) => {
+      res.writeHead(409);
+      res.end("<html>");
+    };
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "conflict",
+      reason: "the delivery can't be replayed right now",
+    });
+  });
+
+  it("reports 401 as unauthorized and 404 as not found", async () => {
+    handler = json(401, { message: "Missing or invalid API key" });
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "unauthorized",
+    });
+    handler = json(404, { message: "Delivery not found" });
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "not_found",
+    });
+  });
+
+  it("doesn't ask the API about an id that isn't a UUID", async () => {
+    requestedUrls = [];
+    await expect(replayDelivery(KEY, "../endpoints", { baseUrl })).resolves.toEqual({
+      status: "not_found",
+    });
+    expect(requestedUrls).toEqual([]);
+  });
+
+  it("treats anything but a well-formed 202 as unavailable", async () => {
+    handler = json(200, replayed);
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "unavailable",
+      reason: "HTTP 200",
+    });
+    handler = json(202, { ...replayed, status: "queued" });
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl })).resolves.toEqual({
+      status: "unavailable",
+      reason: "unexpected response",
+    });
+    handler = () => undefined;
+    await expect(replayDelivery(KEY, DELIVERY_ID, { baseUrl, timeoutMs: 100 })).resolves.toEqual({
+      status: "unavailable",
+      reason: "timeout",
     });
   });
 });
