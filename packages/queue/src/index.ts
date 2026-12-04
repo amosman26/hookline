@@ -13,6 +13,12 @@ export const DELIVER_JOB = "deliver";
  */
 export interface DeliveryJobData {
   deliveryId: string;
+  /**
+   * W3C trace context of whatever queued the job (an API request, usually),
+   * so the worker's spans join that trace. Absent when tracing is off and for
+   * jobs the start-up sweep re-queues; the worker then starts a new trace.
+   */
+  trace?: Record<string, string>;
 }
 
 /**

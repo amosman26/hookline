@@ -15,12 +15,14 @@
     "@hookline/db": "workspace:*",
     "@hookline/queue": "workspace:*",
     "@hookline/signing": "workspace:*",
+    "@hookline/telemetry": "workspace:*",
     "bullmq": "^6.7.8",
     "drizzle-orm": "^0.45.4",
     "ioredis": "^5.11.1",
     "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@opentelemetry/sdk-trace": "^3.1.2",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.20.5",
     "@types/pg": "^8.23.1",

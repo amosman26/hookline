@@ -1,5 +1,6 @@
 import { Inject, Injectable } from "@nestjs/common";
 import { deliveries, endpoints, events, type Delivery, type Event } from "@hookline/db";
+import { inSpan } from "@hookline/telemetry";
 import { and, arrayContains, asc, eq, sql } from "drizzle-orm";
 import { DB, type Database } from "../database/database.module";
 import { DeliveryQueue } from "../queue/delivery-queue";
@@ -49,9 +50,26 @@ export class EventsService {
     input: CreateEventInput,
     idempotencyKey?: string,
   ): Promise<AcceptedEvent> {
-    const accepted = await this.store(projectId, input, idempotencyKey ?? null);
-    if (!accepted.replayed) await this.queue.enqueue(accepted.deliveries.map((d) => d.id));
-    return accepted;
+    return inSpan(
+      "accept event",
+      {
+        attributes: {
+          "hookline.project.id": projectId,
+          "hookline.event.type": input.type,
+          "hookline.event.idempotency_key_present": idempotencyKey !== undefined,
+        },
+      },
+      async (span) => {
+        const accepted = await this.store(projectId, input, idempotencyKey ?? null);
+        span.setAttributes({
+          "hookline.event.id": accepted.event.id,
+          "hookline.event.replayed": accepted.replayed,
+          "hookline.deliveries.count": accepted.deliveries.length,
+        });
+        if (!accepted.replayed) await this.queue.enqueue(accepted.deliveries.map((d) => d.id));
+        return accepted;
+      },
+    );
   }
 
   private store(

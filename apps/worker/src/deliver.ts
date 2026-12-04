@@ -8,6 +8,7 @@ import {
   type Event,
 } from "@hookline/db";
 import { sign } from "@hookline/signing";
+import { activeSpan, inSpan, SpanKind, SpanStatusCode } from "@hookline/telemetry";
 import { and, eq, sql } from "drizzle-orm";
 import {
   backoffDelay,
@@ -106,6 +107,50 @@ export function webhookRequest(
 }
 
 /**
+ * The webhook POST as a CLIENT span. Only the scheme, host and port of the
+ * endpoint URL are recorded: its path and query are the customer's and may
+ * hold a token. send() never throws; a network error or timeout is in
+ * `result.error`. Any status from 400 up marks the span as failed.
+ */
+function tracedSend(
+  send: (request: WebhookRequest) => Promise<SendResult>,
+  request: WebhookRequest,
+): Promise<SendResult> {
+  const url = URL.canParse(request.url) ? new URL(request.url) : undefined;
+  const port = url ? Number(url.port || (url.protocol === "https:" ? 443 : 80)) : undefined;
+  return inSpan(
+    "POST",
+    {
+      kind: SpanKind.CLIENT,
+      attributes: {
+        "http.request.method": "POST",
+        ...(url
+          ? {
+              "url.scheme": url.protocol.replace(/:$/, ""),
+              "server.address": url.hostname,
+              "server.port": port,
+            }
+          : {}),
+      },
+    },
+    async (span) => {
+      const result = await send(request);
+      if (result.statusCode !== null) {
+        span.setAttribute("http.response.status_code", result.statusCode);
+      }
+      if (result.error !== null || result.statusCode === null || result.statusCode >= 400) {
+        span.setAttribute("error.type", result.statusCode?.toString() ?? "network");
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          ...(result.error !== null ? { message: result.error } : {}),
+        });
+      }
+      return result;
+    },
+  );
+}
+
+/**
  * Makes one attempt at a delivery and records it. Safe to run twice for the
  * same delivery: anything no longer `pending` is skipped, and the attempt is
  * only recorded if the delivery is still where it was when we read it.
@@ -137,9 +182,20 @@ export async function deliver(
   // Deleted with its endpoint or project, or already finished.
   if (!row || row.delivery.status !== "pending") return { outcome: "skipped" };
 
+  const attemptNumber = row.delivery.attemptCount + 1;
+  const chainAttempt = attemptNumber - row.delivery.chainStart;
+  activeSpan()?.setAttributes({
+    "hookline.event.id": row.event.id,
+    "hookline.event.type": row.event.type,
+    "hookline.endpoint.id": row.endpoint.id,
+    "hookline.delivery.attempt": attemptNumber,
+    "hookline.delivery.chain_attempt": chainAttempt,
+  });
+
   const enabled = row.endpoint.enabled;
   const result: SendResult = enabled
-    ? await (options.send ?? defaultSend)(
+    ? await tracedSend(
+        options.send ?? defaultSend,
         webhookRequest(
           row.event,
           row.endpoint,
@@ -155,8 +211,6 @@ export async function deliver(
         retryAfter: null,
       };
 
-  const attemptNumber = row.delivery.attemptCount + 1;
-  const chainAttempt = attemptNumber - row.delivery.chainStart;
   // A disabled endpoint stays disabled until someone acts, so don't wait on it.
   const verdict: AttemptVerdict = enabled ? classifyAttempt(result.statusCode) : "permanent";
   const status = statusAfter(verdict, chainAttempt);

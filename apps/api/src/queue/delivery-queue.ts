@@ -6,6 +6,7 @@ import {
   queuePrefix,
   type DeliveryJobData,
 } from "@hookline/queue";
+import { inSpan, markFailed, SpanKind, traceCarrier } from "@hookline/telemetry";
 import { Queue } from "bullmq";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -46,12 +47,38 @@ export class DeliveryQueue implements OnApplicationShutdown {
    */
   async enqueue(deliveryIds: readonly string[]): Promise<void> {
     if (deliveryIds.length === 0) return;
+    await inSpan(
+      `send ${DELIVERY_QUEUE}`,
+      {
+        kind: SpanKind.PRODUCER,
+        attributes: {
+          "messaging.system": "bullmq",
+          "messaging.operation.type": "send",
+          "messaging.destination.name": DELIVERY_QUEUE,
+          "messaging.batch.message_count": deliveryIds.length,
+        },
+      },
+      async (span) => {
+        // Each job carries this span's context, so the worker's spans for
+        // the delivery join the trace of the request that queued it.
+        const trace = traceCarrier();
+        const error = await this.add(deliveryIds, trace);
+        if (error !== undefined) markFailed(span, error);
+      },
+    );
+  }
+
+  /** Adds the jobs; returns the error instead of throwing (see enqueue). */
+  private async add(
+    deliveryIds: readonly string[],
+    trace: Record<string, string> | undefined,
+  ): Promise<unknown> {
     const abort = new AbortController();
     try {
       const added = this.get().addBulk(
         deliveryIds.map((deliveryId) => ({
           name: DELIVER_JOB,
-          data: { deliveryId },
+          data: trace ? { deliveryId, trace } : { deliveryId },
           opts: deliveryJobOptions(deliveryId),
         })),
       );
@@ -69,9 +96,11 @@ export class DeliveryQueue implements OnApplicationShutdown {
         `Could not enqueue ${deliveryIds.length} deliveries; they stay pending until the worker sweep`,
         error instanceof Error ? error.stack : String(error),
       );
+      return error;
     } finally {
       abort.abort();
     }
+    return undefined;
   }
 
   async onApplicationShutdown(): Promise<void> {

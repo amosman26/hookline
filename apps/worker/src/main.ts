@@ -5,7 +5,10 @@ import {
   redisConnection,
   type DeliveryJobData,
 } from "@hookline/queue";
+import { shutdownTracing, startTracing } from "@hookline/telemetry";
 import { Queue } from "bullmq";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { enqueuePending } from "./sweep";
 import { createDeliveryWorker } from "./worker";
 
@@ -24,7 +27,21 @@ function concurrencyFromEnv(): number {
   return value;
 }
 
+/** This package's version, for the service.version resource attribute. */
+function version(): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")) as {
+      version?: string;
+    };
+    return pkg.version;
+  } catch {
+    return undefined;
+  }
+}
+
 async function main(): Promise<void> {
+  // Off unless OTEL_EXPORTER_OTLP_ENDPOINT is set.
+  const tracing = startTracing({ serviceName: "hookline-worker", serviceVersion: version() });
   const { db, pool } = createDb(required("DATABASE_URL"));
   const connection = redisConnection(required("REDIS_URL"));
   const concurrency = concurrencyFromEnv();
@@ -49,7 +66,10 @@ async function main(): Promise<void> {
   worker.on("error", (error) => console.error(`worker error: ${error.message}`));
 
   const pending = await enqueuePending(db, queue);
-  console.log(`worker started (concurrency ${concurrency}); ${pending} pending deliveries queued`);
+  console.log(
+    `worker started (concurrency ${concurrency}); ${pending} pending deliveries queued` +
+      (tracing.enabled ? "; OpenTelemetry tracing is on" : ""),
+  );
 
   let stopping = false;
   const stop = async (signal: string) => {
@@ -60,6 +80,8 @@ async function main(): Promise<void> {
     await worker.close();
     await queue.close();
     await pool.end();
+    // Last, so spans from the final deliveries are flushed too.
+    await shutdownTracing();
   };
   process.once("SIGINT", (s) => void stop(s));
   process.once("SIGTERM", (s) => void stop(s));

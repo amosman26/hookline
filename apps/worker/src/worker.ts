@@ -1,7 +1,8 @@
 import type { Database } from "@hookline/db";
 import { DELIVERY_QUEUE, type DeliveryJobData } from "@hookline/queue";
+import { contextFromCarrier, inSpan, SpanKind } from "@hookline/telemetry";
 import { DelayedError, Worker, type ConnectionOptions } from "bullmq";
-import { deliver, type DeliverOptions, type DeliveryOutcome } from "./deliver";
+import { deliver, type DeliverOptions, type DeliveryOutcome, type DeliveryResult } from "./deliver";
 
 export interface DeliveryWorkerOptions extends DeliverOptions {
   db: Database;
@@ -30,7 +31,30 @@ export function createDeliveryWorker(
   return new Worker<DeliveryJobData, DeliveryOutcome>(
     DELIVERY_QUEUE,
     async (job, token) => {
-      const result = await deliver(db, job.data.deliveryId, deliverOptions);
+      const result = await inSpan(
+        `process ${DELIVERY_QUEUE}`,
+        {
+          kind: SpanKind.CONSUMER,
+          // Joins the trace of whatever queued the job. Every retry of a
+          // delivery runs the same job, so its attempts share that parent.
+          parent: contextFromCarrier(job.data.trace),
+          attributes: {
+            "messaging.system": "bullmq",
+            "messaging.operation.type": "process",
+            "messaging.destination.name": DELIVERY_QUEUE,
+            ...(job.id ? { "messaging.message.id": job.id } : {}),
+            "hookline.delivery.id": job.data.deliveryId,
+          },
+        },
+        async (span): Promise<DeliveryResult> => {
+          const delivered = await deliver(db, job.data.deliveryId, deliverOptions);
+          span.setAttribute("hookline.delivery.outcome", delivered.outcome);
+          if (delivered.outcome === "retrying") {
+            span.setAttribute("hookline.delivery.retry_in_ms", delivered.retryInMs);
+          }
+          return delivered;
+        },
+      );
       if (result.outcome !== "retrying") return result.outcome;
       await job.moveToDelayed(Date.now() + result.retryInMs, token);
       // Tells BullMQ the job was rescheduled, not finished or failed.

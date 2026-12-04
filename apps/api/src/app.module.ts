@@ -7,9 +7,11 @@ import { EventsModule } from "./events/events.module";
 import { HealthController } from "./health/health.controller";
 import { ProjectsController } from "./projects/projects.controller";
 import { QueueModule } from "./queue/queue.module";
+import { TelemetryModule } from "./telemetry/telemetry.module";
 
 @Module({
   imports: [
+    TelemetryModule,
     DatabaseModule,
     QueueModule,
     AuthModule,

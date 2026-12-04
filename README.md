@@ -70,6 +70,14 @@ previous attempt, error and the stored response body. A failed or dead delivery 
 replayed from that view (`POST /v1/deliveries/:id/replay`); if the API refuses, for
 example because the endpoint is disabled, its reason is shown beside the button.
 
+Also on main: **OpenTelemetry tracing**, off until `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+Then the API and the worker send spans over OTLP/HTTP to that collector (Jaeger, Tempo,
+Honeycomb or anything else that speaks OTLP), as `hookline-api` and `hookline-worker`.
+One event is one trace: the API request, accepting the event, queueing its deliveries,
+and in the worker every attempt and the webhook POST it made, retries included. A
+`traceparent` header on `POST /v1/events` becomes the parent, so your own trace carries
+on into Hookline's.
+
 Not yet: OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
 [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
@@ -99,7 +107,7 @@ until then this section stays empty rather than guessed.
 ## Engineering decisions
 
 - **Postgres is the source of truth, Redis only carries ids.** A job is just
-  `{ deliveryId }`. If Redis loses a job, the delivery is still `pending` in Postgres
+  `{ deliveryId }`, plus W3C trace context when tracing is on. If Redis loses a job, the delivery is still `pending` in Postgres
   and the start-up sweep queues it again. The job id is the delivery id, so the
   sweep can't create duplicates of a job that is still queued.
 - **Enqueue after commit, never inside the transaction.** The worker can't pick up a
@@ -123,6 +131,13 @@ until then this section stays empty rather than guessed.
   eight hours and is checked against `GET /v1/project` on every page load, so revoking
   a key signs its dashboard sessions out too. The trade-off: no server-side session
   store, so signing out only clears that browser's cookie.
+- **Tracing by hand, not auto-instrumentation.** Spans are created where the work
+  happens (request, accept, enqueue, attempt, POST) with the OpenTelemetry SDK, and
+  the trace context rides inside the BullMQ job, so a delivery's retries hours later
+  still land in the trace of the request that caused them. Auto-instrumentation would
+  add a span per SQL query and Redis command; that detail can be added later, the
+  shape of the trace can't. The webhook span records only the receiver's scheme, host
+  and port, since paths and query strings are the customer's and may hold tokens.
 - **Hand-rolled input validation.** The API surface is small, so plain functions that
   return every problem at once (400 with `message: string[]`) keep the dependencies
   down and the tests direct.
@@ -257,7 +272,9 @@ Unit tests run anywhere. Integration and end-to-end tests use real Postgres and 
 from `DATABASE_URL` and `REDIS_URL` (never mocks of them) and are skipped locally when
 those aren't set; CI runs them against `postgres:16` and `redis:7` service containers.
 The end-to-end suite posts an event to the API, lets a real worker deliver it to a
-local receiver and checks the signature. The dashboard's tests run its API client
+local receiver and checks the signature; a tracing suite follows the same event
+through one trace, from the request span to the webhook POST, and the telemetry
+package checks a real OTLP/HTTP export. The dashboard's tests run its API client
 against a real local HTTP server, including timeouts and refused connections.
 
 ## Project structure
@@ -273,6 +290,7 @@ packages/
   db/         Drizzle schema, SQL migrations and migrate CLI
   queue/      Queue name, job shape and Redis connection shared by API and worker
   signing/    Zero-dependency HMAC-SHA256 sign and verify
+  telemetry/  OpenTelemetry set-up, span helpers and trace context for queue jobs
 ```
 
 ## Roadmap
