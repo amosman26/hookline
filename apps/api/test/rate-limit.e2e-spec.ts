@@ -4,11 +4,11 @@ import { Test } from "@nestjs/testing";
 import { apiKeys, events, projects } from "@hookline/db";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import request from "supertest";
 import { AppModule } from "../src/app.module";
 import { generateApiKey } from "../src/auth/api-key";
+import { freePort } from "./support/free-port";
 import { createTestDatabase, describeWithDb, type TestDatabase } from "./support/test-database";
 import { itWithRedis } from "./support/test-redis";
 
@@ -30,16 +30,6 @@ async function startApp(): Promise<INestApplication> {
   const app = moduleRef.createNestApplication();
   await app.init();
   return app;
-}
-
-/** A port nothing listens on: bind one, then close it. */
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  if (!address || typeof address === "string") throw new Error("no port");
-  return address.port;
 }
 
 describeWithDb("ingestion rate limit", () => {

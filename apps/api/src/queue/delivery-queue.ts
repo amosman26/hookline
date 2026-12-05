@@ -13,6 +13,18 @@ import { setTimeout as delay } from "node:timers/promises";
 /** How long a request waits for Redis before giving up on enqueueing. */
 const ENQUEUE_TIMEOUT_MS = 2_000;
 
+/** How long a metrics scrape waits for the queue counts. */
+const COUNT_TIMEOUT_MS = 1_000;
+
+/**
+ * The states a delivery job can sit in: queued, being attempted, or waiting
+ * for its next retry. Finished jobs are removed straight away
+ * (deliveryJobOptions), so `completed` and `failed` are always empty and left
+ * out, and Hookline never uses priorities or flows. Postgres holds outcomes.
+ */
+export const QUEUE_JOB_STATES = ["waiting", "active", "delayed"] as const;
+export type QueueJobState = (typeof QUEUE_JOB_STATES)[number];
+
 /**
  * Producer side of the delivery queue. The BullMQ queue (and its Redis
  * connection) is created on first use, so the API starts and /health answers
@@ -101,6 +113,37 @@ export class DeliveryQueue implements OnApplicationShutdown {
       abort.abort();
     }
     return undefined;
+  }
+
+  /**
+   * Jobs per state, for the metrics endpoint. Undefined when Redis is
+   * unreachable (or REDIS_URL is unset) within the timeout, so a scrape
+   * during a Redis outage still answers instead of hanging.
+   */
+  async jobCounts(
+    timeoutMs = COUNT_TIMEOUT_MS,
+  ): Promise<Record<QueueJobState, number> | undefined> {
+    const abort = new AbortController();
+    try {
+      const counts = this.get().getJobCounts(...QUEUE_JOB_STATES);
+      counts.catch(() => undefined);
+      const raw = await Promise.race([
+        counts,
+        delay(timeoutMs, undefined, { signal: abort.signal }).then(() => {
+          throw new Error(`timed out after ${timeoutMs} ms`);
+        }),
+      ]);
+      return Object.fromEntries(
+        QUEUE_JOB_STATES.map((state) => [state, raw[state] ?? 0]),
+      ) as Record<QueueJobState, number>;
+    } catch (error) {
+      this.logger.warn(
+        `Could not read queue counts: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return undefined;
+    } finally {
+      abort.abort();
+    }
   }
 
   async onApplicationShutdown(): Promise<void> {

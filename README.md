@@ -78,6 +78,15 @@ and in the worker every attempt and the webhook POST it made, retries included. 
 `traceparent` header on `POST /v1/events` becomes the parent, so your own trace carries
 on into Hookline's.
 
+Also on main: **Prometheus metrics** at `GET /metrics` on the API: request latency as
+a histogram by method, route template and status (`hookline_http_request_duration_seconds`),
+delivery queue depth by state (`hookline_queue_jobs`: waiting, active, delayed for a
+retry), `hookline_queue_up` (0 when Redis couldn't be read during the scrape) and the
+standard Node.js process metrics. It is open by default, like most scrape targets, and
+carries counts and timings only; set `METRICS_TOKEN` to require
+`Authorization: Bearer <token>`. Delivery latency from the worker's side is not
+exported yet.
+
 Not yet: OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
 [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
@@ -138,6 +147,12 @@ until then this section stays empty rather than guessed.
   add a span per SQL query and Redis command; that detail can be added later, the
   shape of the trace can't. The webhook span records only the receiver's scheme, host
   and port, since paths and query strings are the customer's and may hold tokens.
+- **Queue depth is read at scrape time, not counted.** The worker, retries and the
+  start-up sweep all move jobs without the API seeing it, so `/metrics` asks BullMQ
+  for the counts (one cheap Redis read per state) with a 1 s timeout. If Redis is
+  down the scrape still answers, with `hookline_queue_up 0` and no depth series
+  rather than a misleading zero. Route labels are templates (`/v1/deliveries/:id`) and
+  unmatched paths share one label, so ids and 404 probes can't explode the series count.
 - **Hand-rolled input validation.** The API surface is small, so plain functions that
   return every problem at once (400 with `message: string[]`) keep the dependencies
   down and the tests direct.
@@ -194,12 +209,13 @@ delivery and its attempts. It talks to the API at `HOOKLINE_API_URL` (default `h
 
 ## API overview
 
-Every route except `/health` needs `Authorization: Bearer <api key>` and only sees the
+Every route except `/health` and `/metrics` needs `Authorization: Bearer <api key>` and only sees the
 key's own project. Bodies are JSON; unknown fields are rejected with `400`.
 
 | Method   | Path                              | Purpose                                                                    |
 | -------- | --------------------------------- | -------------------------------------------------------------------------- |
 | `GET`    | `/health`                         | Liveness check, no auth                                                    |
+| `GET`    | `/metrics`                        | Prometheus metrics; `METRICS_TOKEN` as a Bearer token if set               |
 | `GET`    | `/v1/project`                     | The project the key belongs to                                             |
 | `POST`   | `/v1/endpoints`                   | Register an endpoint; returns its secret once                              |
 | `GET`    | `/v1/endpoints`                   | List endpoints                                                             |
@@ -274,7 +290,8 @@ those aren't set; CI runs them against `postgres:16` and `redis:7` service conta
 The end-to-end suite posts an event to the API, lets a real worker deliver it to a
 local receiver and checks the signature; a tracing suite follows the same event
 through one trace, from the request span to the webhook POST, and the telemetry
-package checks a real OTLP/HTTP export. The dashboard's tests run its API client
+package checks a real OTLP/HTTP export. The metrics suite reads queue depth from a real
+Redis queue and checks that a scrape still answers when Redis is unreachable. The dashboard's tests run its API client
 against a real local HTTP server, including timeouts and refused connections.
 
 ## Project structure
@@ -283,7 +300,7 @@ against a real local HTTP server, including timeouts and refused connections.
 docs/
   adr/        Architecture decision records
 apps/
-  api/        NestJS REST API: auth, endpoints, events, replay, create-key CLI
+  api/        NestJS REST API: auth, endpoints, events, replay, metrics, create-key CLI
   worker/     BullMQ consumer that signs, sends and records attempts
   dashboard/  Next.js (App Router) dashboard that signs in with an API key
 packages/
