@@ -6,6 +6,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -153,11 +154,20 @@ export const deliveries = pgTable(
  * full history of a delivery can be shown. `statusCode` is null when no
  * response arrived (network error, timeout); `error` says why. The response
  * body is truncated to 4 KB before it is stored.
+ *
+ * The busiest table, so it is partitioned by month on attempted_at (UTC) and
+ * old months are dropped whole by the retention job (see partitions.ts and
+ * docs/adr/0002). Drizzle can't describe partitioning: migration 0005 creates
+ * the table by hand, and this definition only has to match its columns and
+ * keys. Postgres requires unique keys on a partitioned table to include the
+ * partition column, hence the composite primary key and a plain index on
+ * (delivery_id, attempt_number); the worker's compare-and-set on
+ * deliveries.attempt_count is what stops an attempt being recorded twice.
  */
 export const deliveryAttempts = pgTable(
   "delivery_attempts",
   {
-    id: uuid("id").primaryKey().defaultRandom(),
+    id: uuid("id").notNull().defaultRandom(),
     deliveryId: uuid("delivery_id")
       .notNull()
       .references(() => deliveries.id, { onDelete: "cascade" }),
@@ -169,12 +179,9 @@ export const deliveryAttempts = pgTable(
     attemptedAt: timestamp("attempted_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    // Attempts are numbered per delivery; the worker relies on this to never
-    // record the same attempt twice.
-    uniqueIndex("delivery_attempts_delivery_id_attempt_number_key").on(
-      t.deliveryId,
-      t.attemptNumber,
-    ),
+    primaryKey({ columns: [t.id, t.attemptedAt] }),
+    // Serves the attempt timeline: every attempt of one delivery, in order.
+    index("delivery_attempts_delivery_id_attempt_number_idx").on(t.deliveryId, t.attemptNumber),
   ],
 );
 

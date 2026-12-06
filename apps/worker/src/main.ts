@@ -9,6 +9,7 @@ import { shutdownTracing, startTracing } from "@hookline/telemetry";
 import { Queue } from "bullmq";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { retentionDaysFromEnv, startPartitionMaintenance } from "./maintenance";
 import { enqueuePending } from "./sweep";
 import { createDeliveryWorker } from "./worker";
 
@@ -45,8 +46,15 @@ async function main(): Promise<void> {
   const { db, pool } = createDb(required("DATABASE_URL"));
   const connection = redisConnection(required("REDIS_URL"));
   const concurrency = concurrencyFromEnv();
+  const retentionDays = retentionDaysFromEnv();
 
   const prefix = queuePrefix();
+
+  // Creates this month's attempt partition (and the next ones) before any
+  // delivery runs, then repeats every few hours. Several workers may do this
+  // at once; Postgres serialises it.
+  const maintenance = startPartitionMaintenance({ db, retentionDays });
+  await maintenance.firstRun;
 
   const queue = new Queue<DeliveryJobData>(DELIVERY_QUEUE, {
     connection,
@@ -67,7 +75,10 @@ async function main(): Promise<void> {
 
   const pending = await enqueuePending(db, queue);
   console.log(
-    `worker started (concurrency ${concurrency}); ${pending} pending deliveries queued` +
+    `worker started (concurrency ${concurrency}); ${pending} pending deliveries queued; ` +
+      (retentionDays === null
+        ? "delivery attempts are kept forever"
+        : `delivery attempts are kept for ${retentionDays} days`) +
       (tracing.enabled ? "; OpenTelemetry tracing is on" : ""),
   );
 
@@ -78,6 +89,7 @@ async function main(): Promise<void> {
     console.log(`${signal} received, finishing in-flight deliveries`);
     // close() waits for running jobs, so no attempt is cut off half-recorded.
     await worker.close();
+    await maintenance.stop();
     await queue.close();
     await pool.end();
     // Last, so spans from the final deliveries are flushed too.

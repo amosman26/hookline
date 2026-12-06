@@ -87,6 +87,14 @@ carries counts and timings only; set `METRICS_TOKEN` to require
 `Authorization: Bearer <token>`. Delivery latency from the worker's side is not
 exported yet.
 
+Also on main: **partitioned attempt history with retention.** `delivery_attempts`, the
+busiest table, is partitioned by month, and the worker drops whole months once they are
+older than `DELIVERY_ATTEMPT_RETENTION_DAYS` (default 90, `0` keeps everything) instead of
+deleting rows one by one. It also creates the next months ahead of time, every 6 hours;
+an attempt for a month without a partition still gets recorded, in a default partition.
+Why, and what it costs, is in
+[ADR 0002](docs/adr/0002-partition-delivery-attempts-by-month.md).
+
 Not yet: OpenAPI docs. The delivery guarantee, the retry policy and
 their known gaps are written up in
 [ADR 0001](docs/adr/0001-at-least-once-delivery-and-retry-policy.md).
@@ -153,6 +161,12 @@ until then this section stays empty rather than guessed.
   down the scrape still answers, with `hookline_queue_up 0` and no depth series
   rather than a misleading zero. Route labels are templates (`/v1/deliveries/:id`) and
   unmatched paths share one label, so ids and 404 probes can't explode the series count.
+- **Old attempts are dropped a month at a time.** Attempts are partitioned by UTC month,
+  so retention is a `DROP TABLE` of a whole partition rather than a `DELETE` that leaves
+  dead rows for vacuum. The cost: Postgres won't enforce a unique key that leaves out the
+  partition column, so "one row per attempt number" now rests on the worker's
+  compare-and-set alone. See
+  [ADR 0002](docs/adr/0002-partition-delivery-attempts-by-month.md).
 - **Hand-rolled input validation.** The API surface is small, so plain functions that
   return every problem at once (400 with `message: string[]`) keep the dependencies
   down and the tests direct.
@@ -291,7 +305,10 @@ The end-to-end suite posts an event to the API, lets a real worker deliver it to
 local receiver and checks the signature; a tracing suite follows the same event
 through one trace, from the request span to the webhook POST, and the telemetry
 package checks a real OTLP/HTTP export. The metrics suite reads queue depth from a real
-Redis queue and checks that a scrape still answers when Redis is unreachable. The dashboard's tests run its API client
+Redis queue and checks that a scrape still answers when Redis is unreachable. The
+partition suite upgrades a database with existing attempts through the migration, checks
+which partition each row lands in, and covers retention, rows parked in the default
+partition and several workers maintaining at once. The dashboard's tests run its API client
 against a real local HTTP server, including timeouts and refused connections.
 
 ## Project structure
@@ -301,10 +318,10 @@ docs/
   adr/        Architecture decision records
 apps/
   api/        NestJS REST API: auth, endpoints, events, replay, metrics, create-key CLI
-  worker/     BullMQ consumer that signs, sends and records attempts
+  worker/     BullMQ consumer that signs, sends and records attempts; partition upkeep
   dashboard/  Next.js (App Router) dashboard that signs in with an API key
 packages/
-  db/         Drizzle schema, SQL migrations and migrate CLI
+  db/         Drizzle schema, SQL migrations, migrate CLI and attempt partitions
   queue/      Queue name, job shape and Redis connection shared by API and worker
   signing/    Zero-dependency HMAC-SHA256 sign and verify
   telemetry/  OpenTelemetry set-up, span helpers and trace context for queue jobs

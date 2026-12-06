@@ -57,9 +57,12 @@ describeWithDb("migrations", () => {
   }
 
   it("creates the core tables", async () => {
+    // Partitions of delivery_attempts are left out: partitions.int-spec covers them.
     const { rows } = await handle.pool.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables
-       WHERE table_schema = 'public' ORDER BY table_name`,
+      `SELECT c.relname AS table_name FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+       ORDER BY c.relname`,
     );
     expect(rows.map((r) => r.table_name)).toEqual([
       "api_keys",
@@ -134,7 +137,7 @@ describeWithDb("migrations", () => {
     expect(left).toHaveLength(0);
   });
 
-  it("numbers attempts uniquely per delivery and deletes them with it", async () => {
+  it("stores attempts with defaults and deletes them with their delivery", async () => {
     const projectId = await newProject();
     const [endpoint] = await handle.db
       .insert(endpoints)
@@ -154,9 +157,7 @@ describeWithDb("migrations", () => {
     const attempt = { deliveryId: delivery.id, attemptNumber: 1, durationMs: 12 };
     const [row] = await handle.db.insert(deliveryAttempts).values(attempt).returning();
     expect(row).toMatchObject({ statusCode: null, responseBody: null, error: null });
-    await expect(handle.db.insert(deliveryAttempts).values(attempt)).rejects.toMatchObject({
-      cause: expect.objectContaining({ code: "23505" }),
-    });
+    expect(row?.attemptedAt).toBeInstanceOf(Date);
 
     await handle.db.delete(deliveries).where(eq(deliveries.id, delivery.id));
     expect(await handle.db.$count(deliveryAttempts)).toBe(0);
