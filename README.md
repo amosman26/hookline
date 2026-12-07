@@ -7,7 +7,21 @@ Reliable webhook delivery for your app: signed, queued and recorded attempt by a
 
 > Early days. v0.2.0 adds retries with backoff, dead-lettering, replay, idempotency keys,
 > rate limiting and secret rotation to the core delivery path. The dashboard and
-> observability are next (see [Roadmap](#roadmap)). A demo will follow the dashboard.
+> observability are next (see [Roadmap](#roadmap)). There is no hosted demo yet; the
+> recording below is the dashboard running locally.
+
+## Demo
+
+![Signing in to the dashboard, opening a failing endpoint and replaying its delivery](docs/images/dashboard-demo.gif)
+
+Sign in with a project API key, open an endpoint whose receiver answers `410 Gone`,
+replay the failed delivery once the receiver is fixed, and watch the second attempt
+succeed with the same `Hookline-Id`. Recorded with Playwright against the API, worker
+and dashboard from this repository and a small local receiver; nothing is mocked.
+
+| Endpoints with 24-hour success rates                                          | One delivery's attempts: two 503s, then a 200                                                    |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| ![Endpoints overview with success rates](docs/images/dashboard-endpoints.png) | ![Attempt timeline with request and response bodies](docs/images/dashboard-attempt-timeline.png) |
 
 ## Why
 
@@ -316,6 +330,7 @@ against a real local HTTP server, including timeouts and refused connections.
 ```text
 docs/
   adr/        Architecture decision records
+  images/     Dashboard screenshots and the demo recording
 apps/
   api/        NestJS REST API: auth, endpoints, events, replay, metrics, create-key CLI
   worker/     BullMQ consumer that signs, sends and records attempts; partition upkeep
