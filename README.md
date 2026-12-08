@@ -98,8 +98,11 @@ delivery queue depth by state (`hookline_queue_jobs`: waiting, active, delayed f
 retry), `hookline_queue_up` (0 when Redis couldn't be read during the scrape) and the
 standard Node.js process metrics. It is open by default, like most scrape targets, and
 carries counts and timings only; set `METRICS_TOKEN` to require
-`Authorization: Bearer <token>`. Delivery latency from the worker's side is not
-exported yet.
+`Authorization: Bearer <token>`. The worker exports its own `/metrics` when
+`METRICS_PORT` is set (same `METRICS_TOKEN` rule): how long each webhook request took, by
+outcome (`hookline_delivery_attempt_duration_seconds`: succeeded, retrying, failed, dead),
+and the time from the API accepting an event to a delivery succeeding, queueing and
+retries included (`hookline_delivery_latency_seconds`).
 
 Also on main: **partitioned attempt history with retention.** `delivery_attempts`, the
 busiest table, is partitioned by month, and the worker drops whole months once they are
@@ -175,6 +178,12 @@ until then this section stays empty rather than guessed.
   down the scrape still answers, with `hookline_queue_up 0` and no depth series
   rather than a misleading zero. Route labels are templates (`/v1/deliveries/:id`) and
   unmatched paths share one label, so ids and 404 probes can't explode the series count.
+- **Delivery timings come from the worker, on a port of its own.** Only the worker sees
+  an attempt finish, so it serves its own `/metrics` from a bare `node:http` listener
+  (opt-in with `METRICS_PORT`) rather than pushing numbers through Redis to the API.
+  Labels are the outcome only, never the endpoint, so the series count stays fixed
+  however many customers there are. Event-to-success latency compares Postgres's
+  `created_at` with the worker's clock, so it assumes the two are kept in sync (NTP).
 - **Old attempts are dropped a month at a time.** Attempts are partitioned by UTC month,
   so retention is a `DROP TABLE` of a whole partition rather than a `DELETE` that leaves
   dead rows for vacuum. The cost: Postgres won't enforce a unique key that leaves out the
@@ -319,7 +328,8 @@ The end-to-end suite posts an event to the API, lets a real worker deliver it to
 local receiver and checks the signature; a tracing suite follows the same event
 through one trace, from the request span to the webhook POST, and the telemetry
 package checks a real OTLP/HTTP export. The metrics suite reads queue depth from a real
-Redis queue and checks that a scrape still answers when Redis is unreachable. The
+Redis queue and checks that a scrape still answers when Redis is unreachable; the worker's
+metrics are fed from real recorded attempts and scraped over HTTP, token included. The
 partition suite upgrades a database with existing attempts through the migration, checks
 which partition each row lands in, and covers retention, rows parked in the default
 partition and several workers maintaining at once. The dashboard's tests run its API client
@@ -333,7 +343,8 @@ docs/
   images/     Dashboard screenshots and the demo recording
 apps/
   api/        NestJS REST API: auth, endpoints, events, replay, metrics, create-key CLI
-  worker/     BullMQ consumer that signs, sends and records attempts; partition upkeep
+  worker/     BullMQ consumer that signs, sends and records attempts; partition upkeep;
+              delivery metrics
   dashboard/  Next.js (App Router) dashboard that signs in with an API key
 packages/
   db/         Drizzle schema, SQL migrations, migrate CLI and attempt partitions

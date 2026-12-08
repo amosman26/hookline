@@ -8,7 +8,16 @@ export {
   webhookRequest,
   USER_AGENT,
 } from "./deliver";
-export type { DeliverOptions, DeliveryOutcome, DeliveryResult } from "./deliver";
+export type { DeliverOptions, DeliveryOutcome, DeliveryResult, RecordedAttempt } from "./deliver";
+export {
+  ATTEMPT_DURATION_BUCKETS,
+  DELIVERY_LATENCY_BUCKETS,
+  metricsPortFromEnv,
+  metricsTokenFromEnv,
+  startMetricsServer,
+  WorkerMetrics,
+} from "./metrics";
+export type { MetricsServer, MetricsServerOptions } from "./metrics";
 export { backoffDelay, classifyAttempt, MAX_ATTEMPTS, parseRetryAfter } from "./retry";
 export type { AttemptVerdict } from "./retry";
 export { enqueuePending } from "./sweep";

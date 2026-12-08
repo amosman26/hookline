@@ -1,7 +1,7 @@
 import { deliveries, deliveryAttempts, endpoints, events, projects } from "@hookline/db";
 import { verify } from "@hookline/signing";
 import { asc, eq } from "drizzle-orm";
-import { deliver, USER_AGENT } from "../src/deliver";
+import { deliver, USER_AGENT, type RecordedAttempt } from "../src/deliver";
 import { MAX_ATTEMPTS, RETRY_BASE_DELAY_MS } from "../src/retry";
 import { RESPONSE_BODY_LIMIT } from "../src/send";
 import { Receiver } from "./support/receiver";
@@ -344,6 +344,78 @@ describeWithDb("deliver", () => {
     expect(after).toMatchObject({ status: "succeeded", attemptCount: 1 });
     expect(attempts).toHaveLength(1);
   });
+
+  describe("onAttempt", () => {
+    const fixedSend = (statusCode: number) => async () => ({
+      statusCode,
+      durationMs: 37,
+      responseBody: "",
+      error: null,
+      retryAfter: null,
+    });
+
+    it("reports each recorded attempt with its outcome, duration and event time", async () => {
+      const { delivery, event } = await pendingDelivery();
+      const seen: RecordedAttempt[] = [];
+      const onAttempt = (attempt: RecordedAttempt) => seen.push(attempt);
+
+      await deliver(testDb.db, delivery.id, { send: fixedSend(503), onAttempt });
+      await deliver(testDb.db, delivery.id, { send: fixedSend(200), onAttempt });
+
+      expect(seen).toEqual([
+        { outcome: "retrying", sent: true, durationMs: 37, eventCreatedAt: event.createdAt },
+        { outcome: "succeeded", sent: true, durationMs: 37, eventCreatedAt: event.createdAt },
+      ]);
+    });
+
+    it("reports failed, dead and unsent attempts", async () => {
+      const seen: RecordedAttempt[] = [];
+      const onAttempt = (attempt: RecordedAttempt) => seen.push(attempt);
+      const refused = await pendingDelivery();
+      const lastTry = await pendingDelivery({}, MAX_ATTEMPTS - 1);
+      const disabled = await pendingDelivery({ enabled: false });
+
+      await deliver(testDb.db, refused.delivery.id, { send: fixedSend(410), onAttempt });
+      await deliver(testDb.db, lastTry.delivery.id, { send: fixedSend(500), onAttempt });
+      await deliver(testDb.db, disabled.delivery.id, { onAttempt });
+
+      expect(seen.map(({ outcome, sent }) => ({ outcome, sent }))).toEqual([
+        { outcome: "failed", sent: true },
+        { outcome: "dead", sent: true },
+        { outcome: "failed", sent: false },
+      ]);
+    });
+
+    it("is not called for a skipped run", async () => {
+      const { delivery } = await pendingDelivery();
+      await deliver(testDb.db, delivery.id);
+      const onAttempt = jest.fn();
+
+      await expect(deliver(testDb.db, delivery.id, { onAttempt })).resolves.toEqual({
+        outcome: "skipped",
+      });
+      expect(onAttempt).not.toHaveBeenCalled();
+    });
+
+    it("keeps the result when the callback throws, since the attempt is already recorded", async () => {
+      const { delivery } = await pendingDelivery();
+      const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        await expect(
+          deliver(testDb.db, delivery.id, {
+            onAttempt: () => {
+              throw new Error("boom");
+            },
+          }),
+        ).resolves.toEqual({ outcome: "succeeded" });
+        expect(error).toHaveBeenCalledWith("onAttempt failed: boom");
+      } finally {
+        error.mockRestore();
+      }
+      expect((await state(delivery.id)).delivery?.status).toBe("succeeded");
+    });
+  });
+
   describe("during a secret rotation", () => {
     const PREVIOUS = "whsec_previous-secret";
 

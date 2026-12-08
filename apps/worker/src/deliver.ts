@@ -35,6 +35,17 @@ export type DeliveryResult =
 
 export type DeliveryOutcome = DeliveryResult["outcome"];
 
+/** One attempt deliver() made and recorded, as reported to `onAttempt`. */
+export interface RecordedAttempt {
+  outcome: Exclude<DeliveryOutcome, "skipped">;
+  /** False when nothing was sent because the endpoint is disabled. */
+  sent: boolean;
+  /** How long the webhook request took; 0 when nothing was sent. */
+  durationMs: number;
+  /** When the API accepted the event, by Postgres's clock. */
+  eventCreatedAt: Date;
+}
+
 export interface DeliverOptions {
   /** Swappable for tests; defaults to a real HTTP POST. */
   send?: (request: WebhookRequest) => Promise<SendResult>;
@@ -47,6 +58,12 @@ export interface DeliverOptions {
    * fixed one. Retry-After can still lengthen it.
    */
   retryDelay?: (attemptNumber: number) => number;
+  /**
+   * Called once an attempt is recorded (never for a skipped run), for
+   * metrics. It must not throw; if it does, the error is logged and the
+   * delivery carries on, since the attempt is already committed.
+   */
+  onAttempt?: (attempt: RecordedAttempt) => void;
 }
 
 /**
@@ -243,9 +260,24 @@ export async function deliver(
   });
 
   if (!recorded) return { outcome: "skipped" };
+  report(options.onAttempt, {
+    outcome: status === "pending" ? "retrying" : status,
+    sent: enabled,
+    durationMs: result.durationMs,
+    eventCreatedAt: row.event.createdAt,
+  });
   if (status !== "pending") return { outcome: status };
 
   const policyDelay = (options.retryDelay ?? backoffDelay)(chainAttempt);
   const retryAfter = parseRetryAfter(result.retryAfter, Date.now());
   return { outcome: "retrying", retryInMs: nextRetryDelay(policyDelay, retryAfter) };
+}
+
+function report(onAttempt: DeliverOptions["onAttempt"], attempt: RecordedAttempt): void {
+  if (!onAttempt) return;
+  try {
+    onAttempt(attempt);
+  } catch (error) {
+    console.error(`onAttempt failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }

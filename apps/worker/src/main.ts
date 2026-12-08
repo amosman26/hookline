@@ -10,6 +10,13 @@ import { Queue } from "bullmq";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { retentionDaysFromEnv, startPartitionMaintenance } from "./maintenance";
+import {
+  metricsPortFromEnv,
+  metricsTokenFromEnv,
+  startMetricsServer,
+  WorkerMetrics,
+  type MetricsServer,
+} from "./metrics";
 import { enqueuePending } from "./sweep";
 import { createDeliveryWorker } from "./worker";
 
@@ -47,6 +54,8 @@ async function main(): Promise<void> {
   const connection = redisConnection(required("REDIS_URL"));
   const concurrency = concurrencyFromEnv();
   const retentionDays = retentionDaysFromEnv();
+  const metricsPort = metricsPortFromEnv();
+  const metricsToken = metricsTokenFromEnv();
 
   const prefix = queuePrefix();
 
@@ -60,7 +69,22 @@ async function main(): Promise<void> {
     connection,
     ...(prefix ? { prefix } : {}),
   });
-  const worker = createDeliveryWorker({ db, connection, concurrency, prefix });
+  // Off unless METRICS_PORT is set; the API already exports queue depth, this
+  // adds what only the worker sees: how long attempts and deliveries take.
+  let metrics: WorkerMetrics | undefined;
+  let metricsServer: MetricsServer | undefined;
+  if (metricsPort !== null) {
+    metrics = new WorkerMetrics();
+    metricsServer = await startMetricsServer({ metrics, port: metricsPort, token: metricsToken });
+  }
+
+  const worker = createDeliveryWorker({
+    db,
+    connection,
+    concurrency,
+    prefix,
+    ...(metrics ? { onAttempt: metrics.observeAttempt } : {}),
+  });
 
   worker.on("completed", (job, outcome) => {
     const line = `delivery ${job.data.deliveryId}: ${outcome}`;
@@ -79,7 +103,8 @@ async function main(): Promise<void> {
       (retentionDays === null
         ? "delivery attempts are kept forever"
         : `delivery attempts are kept for ${retentionDays} days`) +
-      (tracing.enabled ? "; OpenTelemetry tracing is on" : ""),
+      (tracing.enabled ? "; OpenTelemetry tracing is on" : "") +
+      (metricsServer ? `; metrics on port ${metricsServer.port}` : ""),
   );
 
   let stopping = false;
@@ -90,6 +115,8 @@ async function main(): Promise<void> {
     // close() waits for running jobs, so no attempt is cut off half-recorded.
     await worker.close();
     await maintenance.stop();
+    // After the worker, so the last attempts can still be scraped until then.
+    await metricsServer?.close();
     await queue.close();
     await pool.end();
     // Last, so spans from the final deliveries are flushed too.
